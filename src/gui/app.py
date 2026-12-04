@@ -2717,8 +2717,10 @@ class App:
             dpg.add_button(label="Cancel", tag="btn_online_cancel", width=-1, show=False,
                            callback=lambda: self.cancel_online_queue())
         self.txt("muted", "", tag="online_status", wrap=320)
-        dpg.add_input_text(tag="online_queue_list", multiline=True, readonly=True, width=-1, height=100)
-        dpg.add_input_text(tag="online_log", multiline=True, readonly=True, width=-1, height=150)
+        with dpg.child_window(tag="online_queue_list_win", width=-1, height=100, border=True):
+            dpg.add_text("", tag="online_queue_list", wrap=300)
+        with dpg.child_window(tag="online_log_win", width=-1, height=150, border=True):
+            dpg.add_text("", tag="online_log", wrap=300)
 
     def _update_online_convert_visibility(self):
         dpg.configure_item("g_online_iw3", show=bool(dpg.get_value("p_online_convert")))
@@ -2917,6 +2919,16 @@ class App:
             lines.append(line)
         return "\n".join(lines)
 
+    @staticmethod
+    def _scroll_log_to_bottom(win_tag):
+        """Keeps a log/queue child_window pinned to its latest line as text is appended --
+        set_value() alone leaves whatever scroll position the user (or the last update) left it
+        at, so without this the box just fills up with new lines scrolling out of view below.
+        A huge sentinel (DPG/ImGui clamps it to the real max) is used instead of querying
+        get_y_scroll_max() first, since that can be one frame stale right after set_value()."""
+        if dpg.does_item_exist(win_tag):
+            dpg.set_y_scroll(win_tag, 1e6)
+
     # --------------------------------------------------------------- iw3
     def build_iw3_panel(self):
         self.txt("head", "3D Conversion (iw3)")
@@ -2941,7 +2953,8 @@ class App:
             dpg.add_button(label="Cancel", tag="btn_iw3_cancel", width=-1, show=False,
                            callback=lambda: self.cancel_iw3())
         self.txt("muted", "", tag="iw3_status", wrap=320)
-        dpg.add_input_text(tag="iw3_log", multiline=True, readonly=True, width=-1, height=150)
+        with dpg.child_window(tag="iw3_log_win", width=-1, height=150, border=True):
+            dpg.add_text("", tag="iw3_log", wrap=300)
 
     def on_iw3_video(self, sender, app_data):
         path = os.path.normpath(app_data.get("file_path_name") or "")
@@ -3841,8 +3854,10 @@ class App:
                              or self.online_stage1_running or self.online_convert_running)
         if dpg.does_item_exist("online_log") and self.online_lines:
             dpg.set_value("online_log", "\n".join(self.online_lines))
+            self._scroll_log_to_bottom("online_log_win")
         if dpg.does_item_exist("online_queue_list") and self.online_items:
             dpg.set_value("online_queue_list", self._online_queue_text())
+            self._scroll_log_to_bottom("online_queue_list_win")
         if dpg.does_item_exist("online_status"):
             dpg.set_value("online_status", "queue running..." if online_active else
                           ("idle" if self.online_items else ""))
@@ -3854,6 +3869,7 @@ class App:
             self.online_refresh_dirs.clear()
         if self.iw3_busy and dpg.does_item_exist("iw3_log"):
             dpg.set_value("iw3_log", "\n".join(self.iw3_lines))
+            self._scroll_log_to_bottom("iw3_log_win")
         if self.iw3_done is not None:
             out_dir, out_path, err = self.iw3_done
             self.iw3_done = None

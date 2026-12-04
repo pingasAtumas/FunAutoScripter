@@ -32,12 +32,13 @@ def nunif_image_available():
         return False
 
 
-def convert_to_3d(video_path, out_dir, fmt="Full SBS", use_gpu=True, progress=None):
+def convert_to_3d(video_path, out_dir, fmt="Full SBS", use_gpu=True, progress=None, container_name=None):
     """Converts `video_path` to a 3D/stereo video with iw3, writing into `out_dir`.
 
     Returns the output file path. Raises RuntimeError if docker/the nunif image are missing, the
     conversion exits non-zero, or no output file is found afterward. progress(line), if given, is
-    called with each of iw3's own stdout/stderr lines for status display.
+    called with each of iw3's own stdout/stderr lines for status display. container_name, if given,
+    names the container (via --name) so cancel_conversion() can stop it from another thread.
     """
     if not docker_available():
         raise RuntimeError("docker not found on PATH")
@@ -54,8 +55,14 @@ def convert_to_3d(video_path, out_dir, fmt="Full SBS", use_gpu=True, progress=No
     cache_dir = os.path.expanduser("~/.cache/funautoscripter/iw3")
     os.makedirs(cache_dir, exist_ok=True)
     cmd = ["docker", "run", "--rm"]
+    if container_name:
+        cmd += ["--name", container_name]
     if use_gpu:
-        cmd += ["--gpus", "all"]
+        # NOT --gpus all: as of Docker 29.9.2, --gpus all tries to resolve a CDI spec for every
+        # known GPU vendor (including AMD) and fails hard if any of them is absent, even when
+        # you only have an NVIDIA card and its CDI spec resolves fine on its own. Addressing the
+        # NVIDIA CDI device directly sidesteps that multi-vendor check entirely.
+        cmd += ["--device", "nvidia.com/gpu=all"]
     cmd += ["-v", f"{in_dir}:/data/in:ro", "-v", f"{out_dir}:/data/out", "-v", f"{cache_dir}:/root/.cache",
             IMAGE, "python3", "-m", "iw3",
             "-i", f"/data/in/{in_name}", "-o", "/data/out",
@@ -87,3 +94,14 @@ def convert_to_3d(video_path, out_dir, fmt="Full SBS", use_gpu=True, progress=No
     if not out_path or not os.path.exists(out_path):
         raise RuntimeError("iw3 finished but no output file was found:\n" + "\n".join(lines[-20:]))
     return out_path
+
+
+def cancel_conversion(container_name):
+    """Stops a running conversion started with this container_name. --rm cleans it up once killed;
+    convert_to_3d()'s docker run then exits non-zero and raises, same as any other failure."""
+    if not container_name:
+        return
+    try:
+        subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=10)
+    except Exception:
+        pass

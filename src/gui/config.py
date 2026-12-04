@@ -264,6 +264,7 @@ TIPS_UI = {
     "p_iw3_gpu": "Use the GPU inside the Docker container (--gpus all / iw3's --gpu 0). Off uses CPU, which is much slower for depth estimation.",
     "btn_iw3_convert": "Runs iw3 (nagadomi/nunif) via Docker to convert the video to 3D, then copies its .funscript into the output folder with a matching name. Requires Docker and the 'nunif' image to already be built.",
     "iw3_log": "iw3's own output, updated live while converting.",
+    "btn_iw3_cancel": "Stops the running conversion (docker kill on the container). The output folder may contain a partial/incomplete file afterward.",
     "b_over": "Allows Save (and batch processing) to overwrite a video that already has a funscript. Off by default to avoid accidental overwrites.",
     "b_same": "Uses the current crop and region for all videos in the batch.",
     "b_chap": "Detects chapters (and each chapter's direction) for each video if it has no .chapters.json.",

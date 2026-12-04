@@ -106,6 +106,8 @@ class App:
         self.iw3_busy = False
         self.iw3_done = None       # (out_dir, path, error) set by iw3_convert_run, consumed in tick()
         self.iw3_lines = []        # last N lines of iw3's own output, pushed to "iw3_log" each tick
+        self.iw3_container = None  # name of the currently running docker container, for cancel_iw3()
+        self.iw3_cancelled = False
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -2742,8 +2744,11 @@ class App:
             dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_iw3_outdir"))
         dpg.add_combo(list(iw3.FORMATS), default_value="Full SBS", tag="p_iw3_format", label="format", width=150)
         dpg.add_checkbox(label="use GPU", tag="p_iw3_gpu", default_value=True)
-        dpg.add_button(label="Convert to 3D", tag="btn_iw3_convert", width=-1,
-                       callback=lambda: self.start_iw3_convert())
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Convert to 3D", tag="btn_iw3_convert", width=230,
+                           callback=lambda: self.start_iw3_convert())
+            dpg.add_button(label="Cancel", tag="btn_iw3_cancel", width=-1, show=False,
+                           callback=lambda: self.cancel_iw3())
         self.txt("muted", "", tag="iw3_status", wrap=320)
         dpg.add_input_text(tag="iw3_log", multiline=True, readonly=True, width=-1, height=150)
 
@@ -2782,10 +2787,19 @@ class App:
         fmt = dpg.get_value("p_iw3_format") or "Full SBS"
         use_gpu = bool(dpg.get_value("p_iw3_gpu"))
         self.iw3_busy = True
+        self.iw3_cancelled = False
         self.iw3_lines = []
+        self.iw3_container = f"funautoscripter_iw3_{int(time.time() * 1000)}"
         dpg.set_value("iw3_status", "starting conversion...")
         dpg.set_value("iw3_log", "")
         threading.Thread(target=self.iw3_convert_run, args=(video, out_dir, fmt, use_gpu), daemon=True).start()
+
+    def cancel_iw3(self):
+        if not self.iw3_busy:
+            return
+        self.iw3_cancelled = True
+        self.status = "cancelling 3D conversion..."
+        iw3.cancel_conversion(self.iw3_container)
 
     def iw3_convert_run(self, video, out_dir, fmt, use_gpu):
         def progress(line):
@@ -2793,7 +2807,8 @@ class App:
             del self.iw3_lines[:-40]
             self.status = line[-200:]
         try:
-            out_path = iw3.convert_to_3d(video, out_dir, fmt=fmt, use_gpu=use_gpu, progress=progress)
+            out_path = iw3.convert_to_3d(video, out_dir, fmt=fmt, use_gpu=use_gpu, progress=progress,
+                                         container_name=self.iw3_container)
             script = os.path.splitext(video)[0] + ".funscript"
             paired = os.path.splitext(out_path)[0] + ".funscript"
             shutil.copy2(script, paired)
@@ -2802,9 +2817,10 @@ class App:
                 shutil.copy2(axis2, os.path.splitext(out_path)[0] + suffix)
             self.iw3_done = (out_dir, out_path, None)
         except Exception as e:
-            self.iw3_done = (out_dir, None, str(e))
+            self.iw3_done = (out_dir, None, "cancelled" if self.iw3_cancelled else str(e))
         finally:
             self.iw3_busy = False
+            self.iw3_container = None
 
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
@@ -3639,7 +3655,11 @@ class App:
         if self.iw3_done is not None:
             out_dir, out_path, err = self.iw3_done
             self.iw3_done = None
-            if err:
+            if err == "cancelled":
+                self.status = "3D conversion cancelled"
+                if dpg.does_item_exist("iw3_status"):
+                    dpg.set_value("iw3_status", "cancelled")
+            elif err:
                 self.status = f"3D conversion failed: {err}"
                 if dpg.does_item_exist("iw3_status"):
                     dpg.set_value("iw3_status", f"failed: {err}")
@@ -3648,6 +3668,8 @@ class App:
                 if dpg.does_item_exist("iw3_status"):
                     dpg.set_value("iw3_status", f"converted: {os.path.basename(out_path)} (paired with its .funscript)")
         dpg.configure_item("btn_cancel", show=self.flowing or self.bulk)
+        if dpg.does_item_exist("btn_iw3_cancel"):
+            dpg.configure_item("btn_iw3_cancel", show=self.iw3_busy)
         self.handle_mouse()
         self._update_vplot_letterbox()
         self._handle_vplot_pan_zoom()

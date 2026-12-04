@@ -4,6 +4,7 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- GUI: up/down arrows now jump to the next/previous funscript keyframe, using the computed result or a loaded `.funscript`'s keyframes (Ctrl+up/down still nudges the last-touched slider).
 - Added CLAUDE.md rules: document hierarchically with a README per folder/module, keep all docs in sync with the project's actual state, and provide a way to test whenever developing something new.
 - Fixed README.md: removed references to a `tests/` test suite that was documented but never existed in the repo, and corrected the "VR180 fisheye distortion — not corrected" limitation (fixed by `--projection`, see above).
 - Added `--projection {fisheye,equirect,hequirect}` with `--in-fov`/`--out-fov`/`--yaw`/`--pitch`: real VR lens/map distortion correction via ffmpeg's `v360` filter, independent of `--sbs`/`--tb`/`--crop`. Fixes #7.

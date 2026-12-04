@@ -756,6 +756,7 @@ class App:
     SHORTCUTS = [
         ("Space", "play or pause"),
         ("Left / Right", "one frame (with Shift, ten frames)"),
+        ("Up / Down", "next or previous funscript keyframe"),
         ("Ctrl+Left / Right", "nudge last-touched slider by one step"),
         ("Ctrl+Up / Down", "nudge last-touched slider by ten steps"),
         ("I", "invert the active chapter"),
@@ -787,6 +788,8 @@ class App:
             self._nudge_last_slider(-1 if k == "left" else 1, large=False)
         elif k in ("up", "down") and ctrl:
             self._nudge_last_slider(-1 if k == "down" else 1, large=True)
+        elif k in ("up", "down"):
+            self.keyframe_step(k == "up")
         elif k in ("left", "right"):
             self.frame_step((10 if shift else 1) * (-1 if k == "left" else 1))
         elif k == "o":
@@ -1942,6 +1945,24 @@ class App:
         if self.src is None:
             return
         self.scrub_to(self.t + n / self.fps())
+
+    def keyframe_step(self, forward):
+        """Up and down arrow keys: jump to the next/previous funscript keyframe. Uses the computed
+        result if available, otherwise the keyframes of a loaded .funscript (no flow needed)."""
+        if self.src is None:
+            return
+        pts = self.res["pts"] if self.res is not None else self.loaded_pts
+        if not pts:
+            return
+        cur_ms = self.t * 1000.0
+        times = [p[0] for p in pts]
+        if forward:
+            later = [t for t in times if t > cur_ms + 1e-6]
+            nt = min(later) if later else times[-1]
+        else:
+            earlier = [t for t in times if t < cur_ms - 1e-6]
+            nt = max(earlier) if earlier else times[0]
+        self.scrub_to(nt / 1000.0)
 
     def set_time(self, t):
         r = self.res

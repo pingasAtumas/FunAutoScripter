@@ -29,9 +29,17 @@ src/
 - Minimal dependencies: numpy, scipy, opencv, matplotlib (only for `--plot`) and system ffmpeg. GUI adds DearPyGui.
 - The system is NixOS. Use `nix-shell` (see `shell.nix`), never global `pip install`.
 - User-facing text (logs, help, new comments) must be in English.
-- Document everything, hierarchically, so a person can understand a change without reading the code: a one-line entry in `CHANGELOG.md` (what/why) for every change, a short note in this file (CLAUDE.md) for anything that changes behaviour, a new flag, a new file, or a rule future work should follow, and inline comments only for the non-obvious "why" (see the top-level style rules). The order is CHANGELOG → CLAUDE.md → code comments, from least to most detail — someone should be able to stop reading at any level and still have an accurate picture.
+- Document everything, hierarchically, so a person can understand the app and any change to it without reading the code:
+  - `CHANGELOG.md` (root) — one line per change, what/why, newest first.
+  - `README.md` (root) — what the project is and how to use it, for end users.
+  - `README.md` in every folder/module (`src/README.md`, `src/gui/README.md`, etc.) — what that folder contains and what each file in it does, for contributors. A new folder gets a README when it gets its second file.
+  - This file (`CLAUDE.md`) — detailed behaviour, parameters, pipeline internals and known limitations.
+  - Inline code comments — only the non-obvious "why" (see the top-level style rules).
+  - The order is CHANGELOG → root README → folder READMEs → CLAUDE.md → code comments, from least to most detail — someone should be able to stop reading at any level and still have an accurate picture, and never need to open source files just to find out what a folder or module does.
+- Documentation must always reflect the current state of the project. When a change makes any of the above stale (a flag renamed or removed, a file moved, a behaviour changed, a limitation fixed), update every affected doc in the same commit — a doc describing something that no longer exists, or missing something that now does, is a bug.
 - Always update `CHANGELOG.md` in the same commit as the change it describes, under `## [Unreleased]` (or a new version section if the commit bumps the version). Never batch changelog updates into a separate later commit.
 - Commit in small, focused units: one logical change per commit, each with its own changelog entry. Prefer several small commits over one large one, so the history (and the changelog) stays easy to review.
+- When developing something, make a way to test it whenever possible, even without a test framework (none is set up — see Testing below): a small script under `tests/` that exercises the change end-to-end (e.g. a synthetic clip + expected result), or at minimum the exact manual command(s) to run and what output to check. Don't ship a change with no way for the next person (or future you) to verify it still works.
 
 ## How to run
 

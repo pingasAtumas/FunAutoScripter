@@ -63,24 +63,12 @@ python funautoscripter.py folder/ --recursive --overwrite
 - **Single region per video** — the automatic ROI follows whatever moves when action stops; use `--region` or chapters to fix this
 - **Amplitude not comparable across scenes** — each scene is normalised to its own range
 - **Subtle motion has a hard floor** — below ~0.1 px at analysis resolution, nothing works regardless of settings
-- **VR180 fisheye distortion** — not corrected
+- **VR 360 fisheye distortion** — `--projection` corrects it before analysis, but the output FOV must stay under 180° (a flat/rectilinear image can't represent a full hemisphere)
 - **Video rotation metadata** — not handled
 
 ## Testing
 
-```bash
-# no cuts: vertical object, pause, fast small strokes, horizontal distractor
-python tests/make_test.py test.mp4 truth.npy
-python funautoscripter.py test.mp4 -o test.funscript
-python tests/compare.py test.funscript
-
-# with cuts: 4 scenes, low-contrast backgrounds
-python tests/make_test_cuts.py cuts.mp4 cuts_truth.npy
-python funautoscripter.py cuts.mp4 -o cuts.funscript
-python tests/compare_cuts.py cuts.funscript cuts_truth.npy
-```
-
-Expected correlation with ground truth: ≥0.97 on large strokes, ≥0.96 on small fast strokes, ≥0.978 per scene with cuts.
+There is no automated test suite. Verify changes manually by running the pipeline on a real (or ffmpeg-synthesised) video and inspecting `--plot`/`--debug DIR` output. See "Testing" in `CLAUDE.md` for the reference correlation numbers a healthy pipeline should reproduce.
 
 ## Installation
 

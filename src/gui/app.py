@@ -110,7 +110,7 @@ class App:
         self.online_stage1_running = 0
         self.online_convert_running = False
         self.online_cancelled = False
-        self.online_lines = []          # shared live log, last N lines across all active workers
+        self._online_item_count = 0     # last-seen len(online_items), to auto-scroll only on growth
         self.online_refresh_dirs = set()
         self._online_cv_old_threads = None
         self.iw3_busy = False
@@ -807,9 +807,15 @@ class App:
         ("G", "suggest chapters (automatic)"),
     ]
 
+    # Every editable (non-readonly) add_input_text tag in the app. Keep in sync when adding a new
+    # one, otherwise typing in it will trigger keyboard shortcuts (space = play/pause, arrows =
+    # frame/keyframe step, etc.) instead of entering the character.
+    TEXT_FIELDS = ("preset_name", "out_path", "p_online_url", "p_online_iw3_outdir",
+                  "p_iw3_video", "p_iw3_outdir")
+
     def typing(self):
         """Is a text field active? If so, keys are not shortcuts."""
-        return any(dpg.does_item_exist(t) and dpg.is_item_active(t) for t in ("preset_name", "out_path"))
+        return any(dpg.does_item_exist(t) and dpg.is_item_active(t) for t in self.TEXT_FIELDS)
 
     def key(self, k):
         if self.typing():
@@ -2717,10 +2723,8 @@ class App:
             dpg.add_button(label="Cancel", tag="btn_online_cancel", width=-1, show=False,
                            callback=lambda: self.cancel_online_queue())
         self.txt("muted", "", tag="online_status", wrap=320)
-        with dpg.child_window(tag="online_queue_list_win", width=-1, height=100, border=True):
+        with dpg.child_window(tag="online_queue_list_win", width=-1, height=220, border=True):
             dpg.add_text("", tag="online_queue_list", wrap=300)
-        with dpg.child_window(tag="online_log_win", width=-1, height=150, border=True):
-            dpg.add_text("", tag="online_log", wrap=300)
 
     def _update_online_convert_visibility(self):
         dpg.configure_item("g_online_iw3", show=bool(dpg.get_value("p_online_convert")))
@@ -2762,15 +2766,17 @@ class App:
         for u in urls:
             item = {"url": u, "dest_dir": dest_dir, "do_process": do_process, "do_convert": do_convert,
                     "iw3_out": iw3_out, "iw3_fmt": iw3_fmt, "iw3_gpu": iw3_gpu,
-                    "stage": "queued", "error": None, "video": None, "proc": None, "iw3_container": None}
+                    "stage": "queued", "detail": "", "error": None, "video": None, "proc": None,
+                    "iw3_container": None}
             self.online_items.append(item)
             self.online_pending1.append(item)
         self.status = f"added {len(urls)} video(s) to the queue"
 
     def _online_log(self, item, line):
-        tag = os.path.basename(item.get("video") or item["url"])[:40]
-        self.online_lines.append(f"[{tag}] {line}")
-        del self.online_lines[:-60]
+        """Records `line` as this item's own current status, shown on its own row in the queue
+        list -- not a shared scrolling log, which becomes an unreadable interleaved mess once
+        several items are downloading/processing at once."""
+        item["detail"] = line[-200:]
         self.status = line[-200:]
 
     def _maybe_spawn_online_workers(self):
@@ -2910,12 +2916,15 @@ class App:
             self.open_path(dest_dir)
 
     def _online_queue_text(self):
+        active = ("downloading", "processing", "converting")
         lines = []
         for i, item in enumerate(self.online_items):
             name = os.path.basename(item.get("video") or item["url"])
             line = f"{i + 1}. {name} - {item['stage']}"
             if item.get("error"):
                 line += f": {item['error']}"
+            elif item["stage"] in active and item.get("detail"):
+                line += f": {item['detail']}"
             lines.append(line)
         return "\n".join(lines)
 
@@ -3852,12 +3861,15 @@ class App:
         self._maybe_spawn_online_workers()
         online_active = bool(self.online_pending1 or self.online_pending2
                              or self.online_stage1_running or self.online_convert_running)
-        if dpg.does_item_exist("online_log") and self.online_lines:
-            dpg.set_value("online_log", "\n".join(self.online_lines))
-            self._scroll_log_to_bottom("online_log_win")
         if dpg.does_item_exist("online_queue_list") and self.online_items:
             dpg.set_value("online_queue_list", self._online_queue_text())
-            self._scroll_log_to_bottom("online_queue_list_win")
+            # Only auto-scroll when the list grows (a new item was queued) -- each item keeps its
+            # own status in place as it updates, so unlike a scrolling log this doesn't need (and
+            # shouldn't force) a jump to the bottom on every progress update while the user might
+            # be reading an earlier item's status.
+            if len(self.online_items) != self._online_item_count:
+                self._online_item_count = len(self.online_items)
+                self._scroll_log_to_bottom("online_queue_list_win")
         if dpg.does_item_exist("online_status"):
             dpg.set_value("online_status", "queue running..." if online_active else
                           ("idle" if self.online_items else ""))

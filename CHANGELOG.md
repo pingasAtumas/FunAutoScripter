@@ -4,6 +4,9 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- Fixed: typing in any of the newer text fields (video/output-folder URLs and paths in the Online and 3D Conversion windows) no longer triggers keyboard shortcuts (space, arrows, etc.) -- `typing()` only checked two hardcoded fields and was never updated when these were added.
+- GUI: the Online queue list now shows each video's own live progress (download percentage, processing frame count, or error) on its own row, instead of a single shared scrolling log where multiple videos downloading/processing at once interleaved into an unreadable jumble.
+
 - Fixed: the Online and 3D Conversion windows' log/queue boxes now auto-scroll to the latest line. They were plain multiline text inputs, which don't support programmatic scrolling in DPG at all -- switched to scrollable child windows so new output doesn't just disappear below the visible area.
 
 - GUI: the Online window is now a full queue pipeline — a video **or playlist** URL (`yt-dlp --flat-playlist` expands it into one queue entry per video) can be downloaded, then optionally processed into a `.funscript`, then optionally converted to 3D, all through one "Add to Queue" button. Download+process run several videos at once (configurable "parallel downloads" slider); 3D conversion always runs one at a time regardless, since it's GPU/Docker-bound. Cancel stops everything in flight and clears the rest of the queue.

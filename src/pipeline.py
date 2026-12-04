@@ -249,6 +249,8 @@ def build_parser():
     g.add_argument("--out-fov", type=float, default=130.0, dest="out_fov", metavar="DEGREES",
                    help="output flat field of view in degrees after projection correction (must stay well under 180, edges stretch toward infinity near 180; 100-150 is typical)")
     g.add_argument("--yaw", type=float, default=0.0, metavar="DEGREES", help="VR view direction: left/right, in degrees (-180 to 180). Only with --projection")
+    g.add_argument("--projection-prescale", type=int, default=1280, dest="projection_prescale", metavar="PIXELS",
+                   help="downscale to at most this many pixels (widest side) before the --projection lens correction, since it remaps every pixel and its cost scales with input resolution, not analysis --width. Lower = faster, especially on 4K/8K VR sources; raise it (or set to a very large value) for more correction detail at the cost of speed. Only with --projection")
     g.add_argument("--pitch", type=float, default=0.0, metavar="DEGREES", help="VR view direction: up/down, in degrees (-90 to 90). Only with --projection")
     g.add_argument("--fps", type=int, default=30, help="analysis frame rate")
     g.add_argument("--width", type=int, default=192, help="analysis width in pixels")

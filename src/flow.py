@@ -79,6 +79,8 @@ def parse_zoom(spec):
     return x0, y0, x1, y1
 
 
+PROJECTION_PRESCALE = 1280   # default --projection-prescale: cap (px, widest side) fed into the v360 remap, see decode_cmd
+
 CACHE_VERSION = 2
 
 
@@ -99,6 +101,7 @@ def cache_key(a, sw, sh):
         opt["out_fov"] = getattr(a, "out_fov", 130.0)
         opt["yaw"] = getattr(a, "yaw", 0.0)
         opt["pitch"] = getattr(a, "pitch", 0.0)
+        opt["prescale"] = getattr(a, "projection_prescale", PROJECTION_PRESCALE)
     base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop]
     if opt:
         base.append(opt)
@@ -131,6 +134,19 @@ def decode_cmd(a, color=False):
             sys.exit("--yaw: must be between -180 and 180")
         if not (-90 <= pitch <= 90):
             sys.exit("--pitch: must be between -90 and 90")
+        prescale = getattr(a, "projection_prescale", PROJECTION_PRESCALE)
+        if prescale <= 0:
+            sys.exit("--projection-prescale: must be a positive number of pixels")
+        # v360 remaps every pixel, so its cost scales with input resolution, not with --width (the
+        # final analysis size). VR sources are often 4K-8K wide; downscale to a bounded resolution
+        # before the remap (final a.width is normally far smaller still) rather than running the
+        # full-resolution remap just to immediately throw most of it away in the scale= below.
+        # --projection-prescale controls the cap (lower = faster, higher = more correction detail).
+        pre_w = min(int(cw), prescale)
+        if pre_w < int(cw):
+            pre_h = max(2, int(round(pre_w * ch / cw)))
+            chain.append(f"scale={pre_w}:{pre_h}:flags=area")
+            cw, ch = pre_w, pre_h
         out_v_fov = min(out_fov * ch / cw, 179.0)
         opts = [f"input={projection}", "output=flat", f"h_fov={out_fov:.3f}", f"v_fov={out_v_fov:.3f}",
                 f"yaw={yaw:.3f}", f"pitch={pitch:.3f}", "interp=lanczos"]
@@ -514,6 +530,7 @@ def read_cache_flow_params(a):
                 "out_fov": float(opt.get("out_fov", 130.0)),
                 "yaw": float(opt.get("yaw", 0.0)),
                 "pitch": float(opt.get("pitch", 0.0)),
+                "projection_prescale": float(opt.get("prescale", PROJECTION_PRESCALE)),
                 "zoom": zoom,
             }
             _PARAMS_CACHE[mk] = params

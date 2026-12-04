@@ -226,6 +226,7 @@ TIPS_UI = {
     "p_out_fov": "Output flat field of view in degrees after correction. Keep well under 180 - edges stretch toward infinity near 180. Triggers flow recalculation.",
     "p_yaw": "VR look direction: left/right, in degrees. Triggers flow recalculation.",
     "p_pitch": "VR look direction: up/down, in degrees. Triggers flow recalculation.",
+    "p_projection_prescale": "Downscales to at most this many pixels (widest side) before the VR projection correction, which remaps every pixel and gets much slower on high-resolution VR sources. Lower = faster, higher = more correction detail. Triggers flow recalculation.",
     "p_live": "On: sliders recalculate while dragging. Off: sliders only change the value and calculation happens on Apply Changes (Enter).",
     "btn_apply": "Apply pending parameter changes.  Shortcut: Enter",
     "chap_inv": "Inverts only this chapter, to correct the direction at the end (key I). Saved to the video's .chapters.json.",

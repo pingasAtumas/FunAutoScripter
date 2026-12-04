@@ -1,5 +1,5 @@
 """FunAutoScripter engine — re-exports all public symbols."""
-from .flow import (log, probe, _probe, crop_filter, parse_zoom, CACHE_VERSION, cache_key,
+from .flow import (log, probe, _probe, crop_filter, parse_zoom, CACHE_VERSION, PROJECTION_PRESCALE, cache_key,
                    decode_cmd, Cancelled, NoFlow, extract_flow, BACKEND, FIXED_THREADS,
                    opencl_state, accel_report, pick_jobs, cache_path, cache_valid, load_or_extract,
                    read_cache_vr_zoom, read_cache_flow_params)

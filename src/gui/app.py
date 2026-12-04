@@ -177,6 +177,9 @@ class App:
             v = self.cfg.get(attr)
             if isinstance(v, (int, float)):
                 setattr(self.a, attr, min(max(float(v), lo), hi))
+        pps = self.cfg.get("projection_prescale")
+        if isinstance(pps, (int, float)):
+            self.a.projection_prescale = int(min(max(float(pps), 192.0), 7680.0))
 
     def apply_ui_config(self):
         """Restores widget-only state (overlays, follow cursor, speed, crop)."""
@@ -200,6 +203,8 @@ class App:
         for attr, tag in (("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"), ("yaw", "p_yaw"), ("pitch", "p_pitch")):
             if isinstance(c.get(attr), (int, float)):
                 dpg.set_value(tag, float(c[attr]))
+        if isinstance(c.get("projection_prescale"), (int, float)):
+            dpg.set_value("p_projection_prescale", int(c["projection_prescale"]))
         self._update_vr_proj_visibility()
 
     def snapshot_config(self):
@@ -214,6 +219,7 @@ class App:
             "out_fov": getattr(a, "out_fov", 130.0),
             "yaw": getattr(a, "yaw", 0.0),
             "pitch": getattr(a, "pitch", 0.0),
+            "projection_prescale": getattr(a, "projection_prescale", fl.PROJECTION_PRESCALE),
             "overlays": {t: bool(dpg.get_value(t)) for t in OVERLAYS},
             "follow_w": float(dpg.get_value("follow_w")),
             "speed": dpg.get_value("p_speed"),
@@ -256,6 +262,7 @@ class App:
                 "projection": getattr(a, "projection", "none"), "in_fov": getattr(a, "in_fov", 180.0),
                 "out_fov": getattr(a, "out_fov", 130.0), "yaw": getattr(a, "yaw", 0.0),
                 "pitch": getattr(a, "pitch", 0.0),
+                "projection_prescale": getattr(a, "projection_prescale", fl.PROJECTION_PRESCALE),
                 "width": a.width, "cell": a.cell, "fps": a.fps}
 
     def cache_ok(self):
@@ -270,7 +277,7 @@ class App:
         if self.sig is None:
             return False
         now = self.flow_sig(self.a)
-        keys = ("crop", "zoom", "vr_zoom", "projection", "in_fov", "out_fov", "yaw", "pitch")
+        keys = ("crop", "zoom", "vr_zoom", "projection", "in_fov", "out_fov", "yaw", "pitch", "projection_prescale")
         return any(now[k] != self.sig.get(k) for k in keys)
 
     def stale_reasons(self):
@@ -279,7 +286,7 @@ class App:
         now = self.flow_sig(self.a)
         names = {"crop": "3D/VR crop", "vr_zoom": "VR edge crop", "zoom": "zoom",
                  "projection": "VR projection", "in_fov": "lens FOV", "out_fov": "output FOV",
-                 "yaw": "VR yaw", "pitch": "VR pitch",
+                 "yaw": "VR yaw", "pitch": "VR pitch", "projection_prescale": "VR pre-remap resolution",
                  "width": "analysis width", "cell": "cell size", "fps": "analysis fps"}
         return [names[k] for k in names if now[k] != self.sig[k]]
 
@@ -302,6 +309,7 @@ class App:
         a.width, a.cell, a.fps = params["width"], params["cell"], params["fps"]
         a.projection, a.in_fov, a.out_fov = params["projection"], params["in_fov"], params["out_fov"]
         a.yaw, a.pitch = params["yaw"], params["pitch"]
+        a.projection_prescale = int(params["projection_prescale"])
         if dpg.does_item_exist("p_crop"):
             name = next((k for k, v in CROPS.items() if v == a.crop), "full video")
             dpg.set_value("p_crop", name)
@@ -311,7 +319,8 @@ class App:
             dpg.configure_item("p_vr_zoom", show=is_vr)
         if dpg.does_item_exist("p_projection"):
             dpg.set_value("p_projection", a.projection)
-        for attr, tag in (("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"), ("yaw", "p_yaw"), ("pitch", "p_pitch")):
+        for attr, tag in (("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"), ("yaw", "p_yaw"), ("pitch", "p_pitch"),
+                          ("projection_prescale", "p_projection_prescale")):
             if dpg.does_item_exist(tag):
                 dpg.set_value(tag, getattr(a, attr))
         self._update_vr_proj_visibility()
@@ -511,6 +520,11 @@ class App:
                 changed = True
                 if dpg.does_item_exist(tag):
                     dpg.set_value(tag, params[attr])
+        if int(params["projection_prescale"]) != getattr(a, "projection_prescale", fl.PROJECTION_PRESCALE):
+            a.projection_prescale = int(params["projection_prescale"])
+            changed = True
+            if dpg.does_item_exist("p_projection_prescale"):
+                dpg.set_value("p_projection_prescale", a.projection_prescale)
         if changed:
             self._update_vr_proj_visibility()
 
@@ -1020,6 +1034,9 @@ class App:
             dpg.add_slider_float(label="pitch (deg)", tag="p_pitch", min_value=-90.0, max_value=90.0,
                                  format="%.0f", default_value=getattr(self.a, "pitch", 0.0),
                                  width=170, show=proj != "none", callback=self.on_pitch)
+            dpg.add_slider_int(label="pre-remap cap (px)", tag="p_projection_prescale", min_value=192, max_value=7680,
+                               default_value=int(getattr(self.a, "projection_prescale", fl.PROJECTION_PRESCALE)),
+                               width=170, show=proj != "none", callback=self.on_projection_prescale)
             return
         if name == "Presets":
             self.txt("muted", "", tag="preset_info", wrap=0)
@@ -1874,7 +1891,7 @@ class App:
         proj = getattr(self.a, "projection", "none") or "none"
         if dpg.does_item_exist("p_in_fov"):
             dpg.configure_item("p_in_fov", show=proj == "fisheye")
-        for tag in ("p_out_fov", "p_yaw", "p_pitch"):
+        for tag in ("p_out_fov", "p_yaw", "p_pitch", "p_projection_prescale"):
             if dpg.does_item_exist(tag):
                 dpg.configure_item(tag, show=proj != "none")
 
@@ -1902,6 +1919,11 @@ class App:
     def on_pitch(self, sender, value):
         self._record_slider(sender)
         self.a.pitch = value
+        self.dirty_view = True
+
+    def on_projection_prescale(self, sender, value):
+        self._record_slider(sender)
+        self.a.projection_prescale = int(value)
         self.dirty_view = True
 
     def on_speed(self, sender, value):

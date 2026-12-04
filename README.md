@@ -11,6 +11,7 @@ Built on classical optical flow (OpenCV Farneback). No AI, no neural networks, n
 - Python 3 with numpy, scipy, opencv-python-headless, matplotlib (only for `--plot`)
 - ffmpeg (system)
 - `yt-dlp` (system, optional) — only needed for the GUI's "Online" window (download a video from a URL)
+- Docker with a `nunif` image built from [nagadomi/nunif](https://github.com/nagadomi/nunif) (optional) — only needed for the GUI's "3D Conversion" window
 - NixOS: use `nix-shell` (see `shell.nix`)
 
 ## Usage
@@ -39,6 +40,7 @@ python funautoscripter.py folder/ --recursive --overwrite
 - **Chapter system** — split a video into chapters with different zoom/region settings via `--chapters`
 - **GUI** — `funautoscripter_gui.py` (DearPyGui) with live parameter sliders, timeline, video preview and batch mode
 - **Load from URL** — the GUI's Online window downloads a video from a URL with `yt-dlp` and queues it in the open folder, ready to process like any local file
+- **2D→3D conversion** — the GUI's 3D Conversion window runs [iw3](https://github.com/nagadomi/nunif) via Docker to convert an already-scripted 2D video to 3D, pairing the output with a renamed copy of its `.funscript`
 - **Parameter tuning** — `tune.py` optimises signal parameters against a folder of reference funscripts using Gauss-Newton / Levenberg-Marquardt; outputs a GUI preset directly
 
 ## Key Parameters

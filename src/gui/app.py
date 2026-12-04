@@ -4,6 +4,7 @@ import copy
 import glob
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -14,7 +15,7 @@ import funautoscripter as fl
 from src.gui.utils import (crop_half_rect, post_crop_rect, projection_maps, fmt_time, mix,
                             line_theme, make_theme, heat_rgb, hue_rgb,
                             nice_step, layout_path, config_path, load_config, OVERLAYS, HEAT)
-from src.gui import online
+from src.gui import online, iw3
 from src.gui.config import (CW, CH, PALETTE_RGB, PARAMS, TIPS, TIPS_UI, AXMODES, SEL_MODES,
                             CROPS, OV_H, OV_BAND, CH_COLORS, WINDOWS, THEMES, DEFAULT_THEME,
                              PRESET_ATTRS, PARAM_BY_ATTR, BUILTIN_PRESETS, BOOT_ATTRS, CATEGORIES,
@@ -102,6 +103,9 @@ class App:
         self.online_busy = False
         self.online_done = None    # (dest_dir, path, error) set by online_download_run, consumed in tick()
         self.online_lines = []     # last N lines of yt-dlp's own output, pushed to "online_log" each tick
+        self.iw3_busy = False
+        self.iw3_done = None       # (out_dir, path, error) set by iw3_convert_run, consumed in tick()
+        self.iw3_lines = []        # last N lines of iw3's own output, pushed to "iw3_log" each tick
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -557,6 +561,8 @@ class App:
         self.fresh = True
         self.set_mode("none")
         dpg.set_value("out_path", a.output)
+        if dpg.does_item_exist("p_iw3_video"):
+            dpg.set_value("p_iw3_video", path)
         self.update_sel_text()
         dpg.set_viewport_title("FunAutoScripter: " + os.path.basename(path))
         for i, v in enumerate(self.rows):
@@ -684,6 +690,12 @@ class App:
                              tag="dlg_import_cfg", width=720, height=420, modal=True):
             dpg.add_file_extension(".json")
             dpg.add_file_extension(".*")
+        with dpg.file_dialog(directory_selector=False, show=False, callback=self.on_iw3_video,
+                             tag="dlg_iw3_video", width=720, height=420, modal=True):
+            for ext in (".*", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v"):
+                dpg.add_file_extension(ext)
+        dpg.add_file_dialog(directory_selector=True, show=False, callback=self.on_iw3_outdir,
+                            tag="dlg_iw3_outdir", width=720, height=420, modal=True)
 
         shown = {t: bool(self.cfg.get("windows", {}).get(t, d)) for t, _, d in WINDOWS}
         self.build_menu(shown)
@@ -726,6 +738,8 @@ class App:
             self.build_folder_panel()
         with self.win("w_online", shown):
             self.build_online_panel()
+        with self.win("w_iw3", shown):
+            self.build_iw3_panel()
         with self.win("w_tl", shown, no_scrollbar=True):
             self.build_timeline()
 
@@ -956,6 +970,7 @@ class App:
             "w_chapters": (vw + pw, y1, iw, rh + vidctrl_h),
             "w_folder": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_online": (max(0, W - 330), y1, 330, rh + vidctrl_h),
+            "w_iw3": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_ov": (0, y1 + rh + vidctrl_h, W, ov_h),
             "w_tl": (0, y1 + rh + vidctrl_h + ov_h, W, max(200, H - (y1 + rh + vidctrl_h + ov_h))),
         }
@@ -2709,6 +2724,88 @@ class App:
         finally:
             self.online_busy = False
 
+    # --------------------------------------------------------------- iw3
+    def build_iw3_panel(self):
+        self.txt("head", "3D Conversion (iw3)")
+        self.txt("muted", "Converts an already-scripted 2D video to 3D, and copies its .funscript "
+                          "alongside the result with a matching name.", wrap=320)
+        if not iw3.docker_available():
+            self.txt("warn", "docker not found on PATH.", wrap=320)
+        elif not iw3.nunif_image_available():
+            self.txt("warn", "docker image 'nunif' not found — build it first "
+                             "(see /home/raulc/Programs/iw3/).", wrap=320)
+        with dpg.group(horizontal=True):
+            dpg.add_input_text(tag="p_iw3_video", width=200, hint="video to convert")
+            dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_iw3_video"))
+        with dpg.group(horizontal=True):
+            dpg.add_input_text(tag="p_iw3_outdir", width=200, hint="output folder")
+            dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_iw3_outdir"))
+        dpg.add_combo(list(iw3.FORMATS), default_value="Full SBS", tag="p_iw3_format", label="format", width=150)
+        dpg.add_checkbox(label="use GPU", tag="p_iw3_gpu", default_value=True)
+        dpg.add_button(label="Convert to 3D", tag="btn_iw3_convert", width=-1,
+                       callback=lambda: self.start_iw3_convert())
+        self.txt("muted", "", tag="iw3_status", wrap=320)
+        dpg.add_input_text(tag="iw3_log", multiline=True, readonly=True, width=-1, height=150)
+
+    def on_iw3_video(self, sender, app_data):
+        path = os.path.normpath(app_data.get("file_path_name") or "")
+        if os.path.exists(path):
+            dpg.set_value("p_iw3_video", path)
+
+    def on_iw3_outdir(self, sender, app_data):
+        path = os.path.normpath(app_data.get("file_path_name") or "")
+        if not os.path.isdir(path):
+            cur = app_data.get("current_path") or ""   # DPG directory-picker quirk, see on_file
+            if cur and os.path.isdir(cur):
+                path = os.path.normpath(cur)
+        if os.path.isdir(path):
+            dpg.set_value("p_iw3_outdir", path)
+
+    def start_iw3_convert(self):
+        if self.iw3_busy:
+            return
+        video = (dpg.get_value("p_iw3_video") or "").strip()
+        out_dir = (dpg.get_value("p_iw3_outdir") or "").strip()
+        if not video or not os.path.exists(video):
+            self.status = "pick a video to convert first"
+            return
+        if not out_dir:
+            self.status = "pick an output folder first"
+            return
+        script = os.path.splitext(video)[0] + ".funscript"
+        if not os.path.exists(script):
+            self.status = f"no .funscript next to {os.path.basename(video)} yet — script it first"
+            return
+        if not iw3.nunif_image_available():
+            self.status = "docker image 'nunif' not found"
+            return
+        fmt = dpg.get_value("p_iw3_format") or "Full SBS"
+        use_gpu = bool(dpg.get_value("p_iw3_gpu"))
+        self.iw3_busy = True
+        self.iw3_lines = []
+        dpg.set_value("iw3_status", "starting conversion...")
+        dpg.set_value("iw3_log", "")
+        threading.Thread(target=self.iw3_convert_run, args=(video, out_dir, fmt, use_gpu), daemon=True).start()
+
+    def iw3_convert_run(self, video, out_dir, fmt, use_gpu):
+        def progress(line):
+            self.iw3_lines.append(line)
+            del self.iw3_lines[:-40]
+            self.status = line[-200:]
+        try:
+            out_path = iw3.convert_to_3d(video, out_dir, fmt=fmt, use_gpu=use_gpu, progress=progress)
+            script = os.path.splitext(video)[0] + ".funscript"
+            paired = os.path.splitext(out_path)[0] + ".funscript"
+            shutil.copy2(script, paired)
+            for axis2 in glob.glob(os.path.splitext(video)[0] + ".*.funscript"):
+                suffix = axis2[len(os.path.splitext(video)[0]):]     # e.g. ".R0.funscript"
+                shutil.copy2(axis2, os.path.splitext(out_path)[0] + suffix)
+            self.iw3_done = (out_dir, out_path, None)
+        except Exception as e:
+            self.iw3_done = (out_dir, None, str(e))
+        finally:
+            self.iw3_busy = False
+
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
         self.txt("head", "Folder")
@@ -3537,6 +3634,19 @@ class App:
                 if dpg.does_item_exist("online_status"):
                     dpg.set_value("online_status", f"downloaded: {os.path.basename(path)}")
                 self.open_path(dest)
+        if self.iw3_busy and dpg.does_item_exist("iw3_log"):
+            dpg.set_value("iw3_log", "\n".join(self.iw3_lines))
+        if self.iw3_done is not None:
+            out_dir, out_path, err = self.iw3_done
+            self.iw3_done = None
+            if err:
+                self.status = f"3D conversion failed: {err}"
+                if dpg.does_item_exist("iw3_status"):
+                    dpg.set_value("iw3_status", f"failed: {err}")
+            else:
+                self.status = f"converted: {os.path.basename(out_path)}"
+                if dpg.does_item_exist("iw3_status"):
+                    dpg.set_value("iw3_status", f"converted: {os.path.basename(out_path)} (paired with its .funscript)")
         dpg.configure_item("btn_cancel", show=self.flowing or self.bulk)
         self.handle_mouse()
         self._update_vplot_letterbox()

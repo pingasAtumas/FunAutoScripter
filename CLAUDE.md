@@ -29,6 +29,9 @@ src/
 - Minimal dependencies: numpy, scipy, opencv, matplotlib (only for `--plot`) and system ffmpeg. GUI adds DearPyGui.
 - The system is NixOS. Use `nix-shell` (see `shell.nix`), never global `pip install`.
 - User-facing text (logs, help, new comments) must be in English.
+- Document everything, hierarchically, so a person can understand a change without reading the code: a one-line entry in `CHANGELOG.md` (what/why) for every change, a short note in this file (CLAUDE.md) for anything that changes behaviour, a new flag, a new file, or a rule future work should follow, and inline comments only for the non-obvious "why" (see the top-level style rules). The order is CHANGELOG → CLAUDE.md → code comments, from least to most detail — someone should be able to stop reading at any level and still have an accurate picture.
+- Always update `CHANGELOG.md` in the same commit as the change it describes, under `## [Unreleased]` (or a new version section if the commit bumps the version). Never batch changelog updates into a separate later commit.
+- Commit in small, focused units: one logical change per commit, each with its own changelog entry. Prefer several small commits over one large one, so the history (and the changelog) stays easy to review.
 
 ## How to run
 

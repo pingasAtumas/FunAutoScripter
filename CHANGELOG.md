@@ -8,3 +8,166 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 - Cache key format changed to a fixed-shape layout (`CACHE_VERSION` 2 → 3); existing flow caches recompute once.
 - Corrected `--vr-zoom`'s help text, which incorrectly claimed to remove fisheye distortion (it is a simple edge trim).
 - GUI: added "VR projection" controls (combo + lens FOV / output FOV / yaw / pitch sliders) in the VR / 3D category, separate from the 3D stereo crop combo, with a live-preview `cv2.remap` approximation so yaw/pitch/FOV changes are visible immediately in the video preview.
+
+## v2.1.2 - 2026-11-24
+
+- Fixed VR edge crop (`--vr-zoom`) resetting after processing.
+- Added a sync-to-cache button.
+
+## v2.1.1 - 2026-11-24
+
+- Fixed the release binary requiring a too-new glibc.
+
+## v2.1.0 - 2026-11-24
+
+- Reworked the GUI into a cleaner docking layout.
+- Added the Chapters window.
+- Various bug fixes.
+
+## v2.0.8 - 2026-11-04
+
+- Save guard now applies only in folder mode.
+
+## v2.0.7 - 2026-11-04
+
+- Added a save guard against overwriting existing funscripts.
+- `tune.py --preset` as a starting point for optimisation.
+
+## v2.0.6 - 2026-11-04
+
+- Added region stability scoring.
+- Added background subtraction (`--bg-subtract`).
+- Added autocorrelation bandpass (`--bp-q`).
+- Added `tune.py` for automatic parameter tuning against reference funscripts.
+
+## v2.0.5 - 2026-10-26
+
+- Fixed layout reset: delete `layout.ini` after `destroy_context`, not before.
+
+## v2.0.4 - 2026-10-26
+
+- Fixed layout reset: delete the ini and close the app immediately.
+
+## v2.0.3 - 2026-10-26
+
+- Fixed `default_layout.ini` missing from the CI build.
+- Fixed `reset_layout`.
+
+## v2.0.2 - 2026-10-26
+
+- Debugged layout copy; moved `create_context` after ini copy.
+- Added a `_MEIPASS` fallback (frozen/PyInstaller builds).
+- Fixed folder-path duplication bug in the file picker (confirmed as a DPG bug on all platforms, not just Windows).
+
+## v2.0.1 - 2026-10-26
+
+- Fixed folder open: DPG duplicates the last path component on Windows.
+
+## v2.0.0 - 2026-10-26
+
+- Added axis lock (`--axis-lock`).
+- Removed the "y axis" mode.
+- Fixed direction resolution.
+
+## v1.9.1 - 2026-10-25
+
+- Restored default layout on first run and on reset.
+- Removed stale `default_layout.ini`; always use `apply_default_layout` on first run.
+
+## v1.9.0 - 2026-10-25
+
+- Chapters can now be excluded from Save.
+
+## v1.8.0 - 2026-10-25
+
+- Added per-chapter axis mode.
+- Added the overview axis selector.
+- Added reset buttons and Ctrl+arrow precision nudge.
+- Added independent Axis 2 signal settings, with header visibility restored on startup.
+- Fixed the file picker (`.*` filter) and timeline axis switch/reset bugs.
+
+## v1.7.0 - 2026-10-25
+
+- Added dual axis support.
+- Added pan/zoom on the signal plots.
+- Added batch chapter detection.
+- Added a cheat sheet and a "Process" button.
+
+## v1.6.0 - 2026-10-15
+
+- Separated the video controls into their own window; letterboxed aspect ratio; scripts can be loaded without flow.
+- Fixed video aspect ratio (removed locked axes, added `no_inputs`).
+- Made the video window scalable; the plot fills available space.
+- Fixed cache invalidation: `vr_zoom` is only included in the cache key when nonzero.
+- Added colour coding for script/cache status in the folder list (prefixes and legend).
+- Fixed an `IndexError` in `draw_overview` when the chapters list is replaced by a background thread.
+- Allowed video playback and scrubbing before flow is computed.
+- Added the VR edge crop slider (`--vr-zoom`).
+
+## v1.5.5 - 2026-10-14
+
+- Lowered the default `--switch` from 1.3 to 0.6 across all presets.
+
+## v1.5.4 - 2026-10-13
+
+- Bundled ffmpeg/ffprobe in the Windows and Linux release binaries.
+
+## v1.5.3 - 2026-10-13
+
+- Reverted to the stable OpenCV `FrameSource` after the ffmpeg pipe rewrite caused crashes.
+- Fixed the ffmpeg pipe `FrameSource` hanging on load and showing a black screen.
+- Fixed a stale `_seek_result` reference in `tick`.
+
+## v1.5.2 - 2026-10-13
+
+- Rewrote `FrameSource` as an ffmpeg pipe with a producer thread.
+
+## v1.5.1 - 2026-10-13
+
+- Downscaled preview frames to a max width of 1280px.
+
+## v1.5.0 - 2026-10-13
+
+- Replaced OpenCV seeking with ffmpeg fast seek.
+- Fixed ffmpeg seek on systems with no GPU; handled rotation metadata.
+- Allowed hardware decoding during ffmpeg seek.
+- Added a pause + "Loading" indicator during seeks, then fixed it (reverted to OpenCV seek, fixed the stuck flag, used the DPG label, fixed the flag clearing too early).
+
+## v1.4.3 - 2026-10-13
+
+- Put all three chapter buttons back on one row.
+
+## v1.4.2 - 2026-10-13
+
+- Fixed the "Remove all" button being hidden by `width=-1` in a horizontal group.
+
+## v1.4.1 - 2026-10-13
+
+- Updated the README.
+- Fixed the "Remove all chapters" button not being visible.
+
+## v1.4.0 - 2026-10-13
+
+- Added the MIT license.
+- Added a "Remove all chapters" button.
+
+## v1.3.0 - 2026-10-12
+
+- Improved batch ETA and fixed a Portuguese legend label.
+- Formatted ETA as h/m/s instead of raw seconds.
+
+## v1.2.1 - 2026-10-12
+
+- Fixed "untested" wording in the README.
+
+## v1.2.0 - 2026-10-12
+
+- Shipped a default layout for first-run users.
+
+## v1.1.0 - 2026-10-12
+
+- Fixed the release workflow: added a checkout step to the release job.
+
+## v1.0.0 - 2026-10-12
+
+- Initial commit: FunAutoScripter, an optical-flow funscript generator.

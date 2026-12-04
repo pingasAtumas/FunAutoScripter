@@ -241,7 +241,15 @@ def build_parser():
     g.add_argument("--tb", action="store_true", help="top-bottom 3D/VR video: analyse one half only (top by default, see --eye)")
     g.add_argument("--eye", choices=["left", "right"], default="left", help="half to analyse with --sbs or --tb (left = left or top, right = right or bottom)")
     g.add_argument("--zoom", metavar="X0:Y0:X1:Y1", help="analyse only this zone, as fractions of the frame (after --crop/--sbs/--tb), using the full analysis width. For subtle motion: see the .roi.png from --plot and set the zone where it occurs. --region becomes relative to this zone")
-    g.add_argument("--vr-zoom", type=float, default=0.0, metavar="FRACTION", dest="vr_zoom", help="VR edge crop: fraction (0.0–0.5) to trim from each edge after --sbs/--tb, before --zoom. Removes fisheye distortion at the edges. E.g. 0.1 trims 10%% from each side.")
+    g.add_argument("--vr-zoom", type=float, default=0.0, metavar="FRACTION", dest="vr_zoom", help="manual residual edge crop: fraction (0.0–0.5) to trim from each edge after --sbs/--tb, before --zoom. A simple linear trim, independent of --projection. E.g. 0.1 trims 10%% from each side.")
+    g.add_argument("--projection", choices=["none", "fisheye", "equirect", "hequirect"], default="none",
+                   help="correct VR lens/map distortion before analysis — independent of --sbs/--tb/--crop (which only pick a stereo half). fisheye = VR180 circular fisheye (use --in-fov), equirect = full 360 equirectangular, hequirect = half-equirectangular (common VR180 export). Applied after --crop/--sbs/--tb, before --vr-zoom and --zoom. Triggers flow recalculation.")
+    g.add_argument("--in-fov", type=float, default=180.0, dest="in_fov", metavar="DEGREES",
+                   help="input fisheye lens field of view in degrees (fisheye only; typical VR180 lenses: 180-200)")
+    g.add_argument("--out-fov", type=float, default=130.0, dest="out_fov", metavar="DEGREES",
+                   help="output flat field of view in degrees after projection correction (must stay well under 180, edges stretch toward infinity near 180; 100-150 is typical)")
+    g.add_argument("--yaw", type=float, default=0.0, metavar="DEGREES", help="VR view direction: left/right, in degrees (-180 to 180). Only with --projection")
+    g.add_argument("--pitch", type=float, default=0.0, metavar="DEGREES", help="VR view direction: up/down, in degrees (-90 to 90). Only with --projection")
     g.add_argument("--fps", type=int, default=30, help="analysis frame rate")
     g.add_argument("--width", type=int, default=192, help="analysis width in pixels")
     g.add_argument("--cell", type=int, default=12, help="grid cell size in pixels")

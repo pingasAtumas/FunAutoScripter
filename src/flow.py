@@ -79,16 +79,26 @@ def parse_zoom(spec):
     return x0, y0, x1, y1
 
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def cache_key(a, sw, sh):
     # Only things that change the flow itself belong here. If you add a stage 1
     # parameter, add it to this list, otherwise the cache goes stale silently.
+    # Optional fields collapse into one dict so the key shape never depends on which
+    # ones are set (a fixed shape keeps read_cache_flow_params() unambiguous).
+    opt = {}
     vr_zoom = getattr(a, "vr_zoom", 0.0) or 0.0
-    base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop]
     if vr_zoom:
-        base.append(vr_zoom)   # only present when nonzero: vr_zoom=0 is identical to no vr_zoom
+        opt["vr_zoom"] = vr_zoom
+    projection = getattr(a, "projection", "none") or "none"
+    if projection != "none":
+        opt["projection"] = projection
+        opt["in_fov"] = getattr(a, "in_fov", 180.0)
+        opt["out_fov"] = getattr(a, "out_fov", 130.0)
+        opt["yaw"] = getattr(a, "yaw", 0.0)
+        opt["pitch"] = getattr(a, "pitch", 0.0)
+    base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop, opt]
     base += [a.zoom, a.start, a.duration]
     return json.dumps(base)
 
@@ -104,6 +114,26 @@ def decode_cmd(a, color=False):
     cell = a.cell
     pix = "bgr24" if color else "gray"
     chain = [cf] if cf else []
+    projection = getattr(a, "projection", "none") or "none"
+    if projection != "none":
+        in_fov = getattr(a, "in_fov", 180.0)
+        out_fov = getattr(a, "out_fov", 130.0)
+        yaw = getattr(a, "yaw", 0.0)
+        pitch = getattr(a, "pitch", 0.0)
+        if not (0 < out_fov < 180):
+            sys.exit("--out-fov: must be between 0 and 180 (exclusive)")
+        if not (0 < in_fov <= 360):
+            sys.exit("--in-fov: must be between 0 and 360")
+        if not (-180 <= yaw <= 180):
+            sys.exit("--yaw: must be between -180 and 180")
+        if not (-90 <= pitch <= 90):
+            sys.exit("--pitch: must be between -90 and 90")
+        out_v_fov = min(out_fov * ch / cw, 179.0)
+        opts = [f"input={projection}", "output=flat", f"h_fov={out_fov:.3f}", f"v_fov={out_v_fov:.3f}",
+                f"yaw={yaw:.3f}", f"pitch={pitch:.3f}", "interp=lanczos"]
+        if projection == "fisheye":
+            opts += [f"ih_fov={in_fov:.3f}", f"iv_fov={in_fov:.3f}"]
+        chain.append("v360=" + ":".join(opts))
     vr_zoom = getattr(a, "vr_zoom", 0.0) or 0.0
     if vr_zoom and a.crop in ("left", "right", "top", "bottom"):
         p = min(max(float(vr_zoom), 0.0), 0.49)
@@ -432,7 +462,7 @@ _PARAMS_CACHE = {}
 
 
 def read_cache_flow_params(a):
-    """Reads width/cell/fps/crop/vr_zoom/zoom from an on-disk flow cache's key, regardless of
+    """Reads width/cell/fps/crop/vr_zoom/projection/in_fov/out_fov/yaw/pitch/zoom from an on-disk flow cache's key, regardless of
     whether current settings match (used to sync the GUI to an existing cache). Always checks the
     whole-video cache path, ignoring a.cache_tag: with chapters, a.cache_tag may be ".chN" for the
     active chapter even though it slices the whole-video cache file (no chapter cache exists on
@@ -458,14 +488,22 @@ def read_cache_flow_params(a):
                 continue
             z = np.load(cp, allow_pickle=False)
             key = json.loads(str(z["key"]))
-            # key: [version, size, sw, sh, width, cell, fps, crop, (opt vr_zoom), zoom, start, dur]
-            if len(key) not in (11, 12):
+            # key: [version, size, sw, sh, width, cell, fps, crop, opt, zoom, start, dur]
+            # opt is a dict of optional stage-1 fields (vr_zoom, projection, in_fov, out_fov, yaw, pitch),
+            # only present when non-default. Fixed shape (always len 12) since CACHE_VERSION 3.
+            if len(key) != 12 or not isinstance(key[8], dict):
                 _PARAMS_CACHE[mk] = None
                 continue
-            has_vr = len(key) == 12
+            opt = key[8]
             params = {
                 "width": int(key[4]), "cell": int(key[5]), "fps": int(key[6]), "crop": key[7],
-                "vr_zoom": float(key[8]) if has_vr else 0.0, "zoom": key[9] if has_vr else key[8],
+                "vr_zoom": float(opt.get("vr_zoom", 0.0)),
+                "projection": opt.get("projection", "none"),
+                "in_fov": float(opt.get("in_fov", 180.0)),
+                "out_fov": float(opt.get("out_fov", 130.0)),
+                "yaw": float(opt.get("yaw", 0.0)),
+                "pitch": float(opt.get("pitch", 0.0)),
+                "zoom": key[9],
             }
             _PARAMS_CACHE[mk] = params
             return params

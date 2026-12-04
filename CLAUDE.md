@@ -73,6 +73,19 @@ With a folder, a video that already has `<name>.funscript` next to it is skipped
 
 `--sbs` and `--tb` are shortcuts for `--crop left|right|top|bottom` (`--eye` chooses the half), so the cache uses the same crop. Test: a side-by-side video where each half has a different motion. With `--sbs` the script matches the left eye (correlation 1.00), with `--sbs --eye right` the right (0.98), and without the flag it follows the other eye (0.00).
 
+## VR lens/map projection (`--projection`)
+
+```
+python funautoscripter.py vr180.mp4 --projection fisheye --in-fov 180 --out-fov 130
+python funautoscripter.py vr360.mp4 --projection equirect --out-fov 110 --yaw 45
+```
+
+`--projection {fisheye,equirect,hequirect}` corrects real VR lens/map distortion before analysis, using ffmpeg's `v360` filter. It is independent of `--sbs`/`--tb`/`--crop`, which only pick a stereo half: a VR180 clip can be mono-fisheye (projection only, no crop) or SBS-fisheye (both). Applied after `--crop`/`--sbs`/`--tb`, before `--vr-zoom` and `--zoom` (so both operate on the corrected/flattened image). `--in-fov` is the input fisheye lens field of view in degrees (typical VR180 lenses: 180-200; ignored for `equirect`/`hequirect`). `--out-fov` is the output flat field of view in degrees (must stay well under 180 — a rectilinear/gnomonic projection cannot represent a full hemisphere, edges stretch toward infinity near 180; 100-150 is typical). `--yaw`/`--pitch` pick which part of the 360/180 sphere to look at (left/right, up/down, in degrees), independent of `--zoom` (which still crops the already-reprojected flat image further). Default `none` keeps the ffmpeg filter chain and cache key unchanged from before this option existed.
+
+`--vr-zoom` is unrelated: a simple linear edge trim, not a real lens correction (its old help text claiming to "remove fisheye distortion" was wrong and has been corrected).
+
+The GUI's "VR / 3D" category exposes `--projection`/`--in-fov`/`--out-fov`/`--yaw`/`--pitch` as their own controls, separate from the 3D crop combo, and the live video preview applies an approximate `cv2.remap` undistortion (see `projection_maps` in `src/gui/utils.py`) so dragging yaw/pitch visibly re-aims the preview — it is a geometric approximation of ffmpeg's `v360` math, not pixel-identical, since it only needs to look right for placing the zoom rectangle.
+
 ## Subtle motion (`--zoom`)
 
 The analysis uses 192 px width. In a 1280 px video, a 1 px movement becomes 0.15 px in the analysis, close to Farneback noise. `--zoom X0:Y0:X1:Y1` (fractions of the frame, after `--crop`/`--sbs`/`--tb`) crops that zone in the original video before downscaling, so the 192 px now only cover the motion zone. `--region` becomes relative to the zone. The cache includes zoom, and old caches were recalculated once when `zoom` was added to the key.
@@ -196,7 +209,7 @@ Any change to the algorithm should be verified against real video to ensure qual
 - When action stops within a scene, the automatic region follows whatever moves next.
 - The manual region is one for the whole video. For different zones over time, run in segments with `--start` and `--duration` and merge.
 - Within a scene, a sudden amplitude change takes a few seconds to be reflected in normalisation.
-- Does not handle video rotation (metadata) or fisheye. For 3D/VR use `--sbs` or `--tb`. VR180 fisheye distortion remains uncorrected, and ffmpeg still decodes the full frame before cropping.
+- Does not handle video rotation (metadata). For 3D use `--sbs` or `--tb`; for VR lens/map distortion use `--projection` (see above) — ffmpeg still decodes the full frame before cropping/correcting.
 
 ## Ideas for later
 

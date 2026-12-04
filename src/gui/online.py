@@ -19,7 +19,7 @@ def download_video(url, dest_dir, progress=None):
     if not yt_dlp_available():
         raise RuntimeError("yt-dlp not found on PATH (install it, or add pkgs.yt-dlp to shell.nix)")
     os.makedirs(dest_dir, exist_ok=True)
-    cmd = ["yt-dlp", "--no-playlist", "--newline",
+    cmd = ["yt-dlp", "--no-playlist", "--newline", "--progress",
            "-o", os.path.join(dest_dir, "%(title)s.%(ext)s"),
            "--print", "after_move:filepath", url]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)

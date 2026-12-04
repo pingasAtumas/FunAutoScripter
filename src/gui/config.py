@@ -257,6 +257,7 @@ TIPS_UI = {
     "b_missing": "Marks only videos that do not yet have a funscript.",
     "p_online_url": "Video URL to download with yt-dlp into the open folder (or the current video's folder). Requires yt-dlp on PATH.",
     "btn_online_dl": "Downloads the URL with yt-dlp, then opens/refreshes the destination folder so the new video appears in the list, ready to process like any local file.",
+    "online_log": "yt-dlp's own progress output (percentage, speed, ETA), updated live while downloading.",
     "b_over": "Allows Save (and batch processing) to overwrite a video that already has a funscript. Off by default to avoid accidental overwrites.",
     "b_same": "Uses the current crop and region for all videos in the batch.",
     "b_chap": "Detects chapters (and each chapter's direction) for each video if it has no .chapters.json.",

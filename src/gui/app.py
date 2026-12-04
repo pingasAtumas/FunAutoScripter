@@ -101,6 +101,7 @@ class App:
         self.bulk_done = False
         self.online_busy = False
         self.online_done = None    # (dest_dir, path, error) set by online_download_run, consumed in tick()
+        self.online_lines = []     # last N lines of yt-dlp's own output, pushed to "online_log" each tick
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -2672,6 +2673,7 @@ class App:
         dpg.add_button(label="Download and queue", tag="btn_online_dl", width=-1,
                        callback=lambda: self.start_online_download())
         self.txt("muted", "", tag="online_status", wrap=320)
+        dpg.add_input_text(tag="online_log", multiline=True, readonly=True, width=-1, height=150)
 
     def start_online_download(self):
         if self.online_busy:
@@ -2689,12 +2691,18 @@ class App:
             self.status = "choose a destination folder, then click Download and queue again"
             return
         self.online_busy = True
+        self.online_lines = []
         dpg.set_value("online_status", "starting download...")
+        dpg.set_value("online_log", "")
         threading.Thread(target=self.online_download_run, args=(url, dest), daemon=True).start()
 
     def online_download_run(self, url, dest):
+        def progress(line):
+            self.online_lines.append(line)
+            del self.online_lines[:-40]    # keep only the last 40 lines
+            self.status = line[-200:]
         try:
-            path = online.download_video(url, dest, progress=lambda line: setattr(self, "status", line[-200:]))
+            path = online.download_video(url, dest, progress=progress)
             self.online_done = (dest, path, None)
         except Exception as e:
             self.online_done = (dest, None, str(e))
@@ -3515,6 +3523,8 @@ class App:
                 self._reload_after_process = None
                 if self.src is not None and self.a.video == path:
                     self.load_video(path)
+        if self.online_busy and dpg.does_item_exist("online_log"):
+            dpg.set_value("online_log", "\n".join(self.online_lines))
         if self.online_done is not None:
             dest, path, err = self.online_done
             self.online_done = None

@@ -100,9 +100,19 @@ class App:
         self.rows = []
         self.folder = None
         self.bulk_done = False
-        self.online_busy = False
-        self.online_done = None    # (dest_dir, path, error) set by online_download_run, consumed in tick()
-        self.online_lines = []     # last N lines of yt-dlp's own output, pushed to "online_log" each tick
+        # Online queue: self.online_items holds every item ever added this session, in order, for
+        # display; items are dicts mutated in place as they move through stages, so the display
+        # always reflects current state. online_pending1/2 hold references to the same dicts and
+        # are just FIFO work lists for the stage-1/stage-2 worker pools to pop from.
+        self.online_items = []
+        self.online_pending1 = []       # stage 1 (download [+ process]), concurrency = p_online_parallel
+        self.online_pending2 = []       # stage 2 (3D conversion), concurrency 1, always
+        self.online_stage1_running = 0
+        self.online_convert_running = False
+        self.online_cancelled = False
+        self.online_lines = []          # shared live log, last N lines across all active workers
+        self.online_refresh_dirs = set()
+        self._online_cv_old_threads = None
         self.iw3_busy = False
         self.iw3_done = None       # (out_dir, path, error) set by iw3_convert_run, consumed in tick()
         self.iw3_lines = []        # last N lines of iw3's own output, pushed to "iw3_log" each tick
@@ -698,6 +708,8 @@ class App:
                 dpg.add_file_extension(ext)
         dpg.add_file_dialog(directory_selector=True, show=False, callback=self.on_iw3_outdir,
                             tag="dlg_iw3_outdir", width=720, height=420, modal=True)
+        dpg.add_file_dialog(directory_selector=True, show=False, callback=self.on_online_iw3_outdir,
+                            tag="dlg_online_iw3_outdir", width=720, height=420, modal=True)
 
         shown = {t: bool(self.cfg.get("windows", {}).get(t, d)) for t, _, d in WINDOWS}
         self.build_menu(shown)
@@ -2686,15 +2698,32 @@ class App:
         if not online.yt_dlp_available():
             self.txt("warn", "yt-dlp not found on PATH — install it, or add pkgs.yt-dlp to shell.nix, "
                              "to use this.", wrap=320)
-        dpg.add_input_text(label="video URL", tag="p_online_url", width=260, hint="https://...")
-        dpg.add_button(label="Download and queue", tag="btn_online_dl", width=-1,
-                       callback=lambda: self.start_online_download())
+        dpg.add_input_text(label="video URL (or playlist)", tag="p_online_url", width=260, hint="https://...")
+        dpg.add_checkbox(label="process after download", tag="p_online_process", default_value=True)
+        dpg.add_checkbox(label="convert to 3D after processing", tag="p_online_convert",
+                         default_value=False, callback=lambda s, v: self._update_online_convert_visibility())
+        with dpg.group(tag="g_online_iw3", show=False):
+            with dpg.group(horizontal=True):
+                dpg.add_input_text(tag="p_online_iw3_outdir", width=180, hint="3D output folder")
+                dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_online_iw3_outdir"))
+            dpg.add_combo(list(iw3.FORMATS), default_value="Full SBS", tag="p_online_iw3_format",
+                         label="format", width=150)
+            dpg.add_checkbox(label="use GPU", tag="p_online_iw3_gpu", default_value=True)
+        dpg.add_slider_int(label="parallel downloads", tag="p_online_parallel", min_value=1, max_value=4,
+                           default_value=2, width=150)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Add to Queue", tag="btn_online_dl", width=230,
+                           callback=lambda: self.start_add_to_queue())
+            dpg.add_button(label="Cancel", tag="btn_online_cancel", width=-1, show=False,
+                           callback=lambda: self.cancel_online_queue())
         self.txt("muted", "", tag="online_status", wrap=320)
+        dpg.add_input_text(tag="online_queue_list", multiline=True, readonly=True, width=-1, height=100)
         dpg.add_input_text(tag="online_log", multiline=True, readonly=True, width=-1, height=150)
 
-    def start_online_download(self):
-        if self.online_busy:
-            return
+    def _update_online_convert_visibility(self):
+        dpg.configure_item("g_online_iw3", show=bool(dpg.get_value("p_online_convert")))
+
+    def start_add_to_queue(self):
         url = (dpg.get_value("p_online_url") or "").strip()
         if not url:
             self.status = "enter a video URL first"
@@ -2705,26 +2734,188 @@ class App:
         dest = self.folder or (os.path.dirname(self.a.video) if self.a.video else None)
         if not dest:
             dpg.show_item("dlg_dir")
-            self.status = "choose a destination folder, then click Download and queue again"
+            self.status = "choose a destination folder, then click Add to Queue again"
             return
-        self.online_busy = True
-        self.online_lines = []
-        dpg.set_value("online_status", "starting download...")
-        dpg.set_value("online_log", "")
-        threading.Thread(target=self.online_download_run, args=(url, dest), daemon=True).start()
+        do_process = bool(dpg.get_value("p_online_process"))
+        do_convert = bool(dpg.get_value("p_online_convert"))
+        iw3_out = iw3_fmt = iw3_gpu = None
+        if do_convert:
+            iw3_out = (dpg.get_value("p_online_iw3_outdir") or "").strip()
+            if not iw3_out:
+                self.status = "pick a 3D output folder first"
+                return
+            iw3_fmt = dpg.get_value("p_online_iw3_format") or "Full SBS"
+            iw3_gpu = bool(dpg.get_value("p_online_iw3_gpu"))
+        self.online_cancelled = False
+        self.status = "listing URL..."
+        threading.Thread(target=self.add_to_queue_run,
+                         args=(url, dest, do_process, do_convert, iw3_out, iw3_fmt, iw3_gpu), daemon=True).start()
 
-    def online_download_run(self, url, dest):
-        def progress(line):
-            self.online_lines.append(line)
-            del self.online_lines[:-40]    # keep only the last 40 lines
-            self.status = line[-200:]
+    def add_to_queue_run(self, url, dest_dir, do_process, do_convert, iw3_out, iw3_fmt, iw3_gpu):
         try:
-            path = online.download_video(url, dest, progress=progress)
-            self.online_done = (dest, path, None)
+            urls = online.list_entries(url)
         except Exception as e:
-            self.online_done = (dest, None, str(e))
+            self.status = f"could not list URL: {e}"
+            return
+        for u in urls:
+            item = {"url": u, "dest_dir": dest_dir, "do_process": do_process, "do_convert": do_convert,
+                    "iw3_out": iw3_out, "iw3_fmt": iw3_fmt, "iw3_gpu": iw3_gpu,
+                    "stage": "queued", "error": None, "video": None, "proc": None, "iw3_container": None}
+            self.online_items.append(item)
+            self.online_pending1.append(item)
+        self.status = f"added {len(urls)} video(s) to the queue"
+
+    def _online_log(self, item, line):
+        tag = os.path.basename(item.get("video") or item["url"])[:40]
+        self.online_lines.append(f"[{tag}] {line}")
+        del self.online_lines[:-60]
+        self.status = line[-200:]
+
+    def _maybe_spawn_online_workers(self):
+        if self.online_pending1 and self.online_stage1_running < max(1, int(dpg.get_value("p_online_parallel") or 1)):
+            parallel = max(1, int(dpg.get_value("p_online_parallel") or 1))
+            if self.online_stage1_running == 0:
+                # first worker of a fresh batch: bracket global OpenCV thread state the same way
+                # process_many() does for folder-batch processing, so concurrent fl.process() calls
+                # don't fight over cv2.setNumThreads (which is process-global, not per-thread).
+                self._online_cv_old_threads = cv2.getNumThreads()
+                share = max(1, (os.cpu_count() or 1) // parallel)
+                fl.FIXED_THREADS["on"] = True
+                cv2.setNumThreads(share)
+            need = min(len(self.online_pending1), parallel - self.online_stage1_running)
+            for _ in range(need):
+                self.online_stage1_running += 1
+                threading.Thread(target=self._online_stage1_worker, daemon=True).start()
+        if self.online_pending2 and not self.online_convert_running:
+            self.online_convert_running = True
+            threading.Thread(target=self._online_stage2_worker, daemon=True).start()
+
+    def _online_stage1_worker(self):
+        try:
+            while True:
+                try:
+                    item = self.online_pending1.pop(0)
+                except IndexError:
+                    return
+                if self.online_cancelled:
+                    item["stage"] = "cancelled"
+                    continue
+                self._run_online_stage1_item(item)
         finally:
-            self.online_busy = False
+            self.online_stage1_running -= 1
+            if self.online_stage1_running == 0 and self._online_cv_old_threads is not None:
+                fl.FIXED_THREADS["on"] = False
+                cv2.setNumThreads(self._online_cv_old_threads)
+                self._online_cv_old_threads = None
+
+    def _run_online_stage1_item(self, item):
+        item["stage"] = "downloading"
+        try:
+            video = online.download_video(item["url"], item["dest_dir"],
+                                          progress=lambda l: self._online_log(item, l),
+                                          on_proc=lambda p: item.__setitem__("proc", p))
+        except Exception as e:
+            item["stage"] = "cancelled" if self.online_cancelled else "failed"
+            item["error"] = None if self.online_cancelled else str(e)
+            return
+        item["video"], item["proc"] = video, None
+        self.online_refresh_dirs.add(item["dest_dir"])
+        if self.online_cancelled:
+            item["stage"] = "cancelled"
+            return
+        if item["do_process"]:
+            item["stage"] = "processing"
+            b = copy.copy(self.a)
+            b.video, b.output = video, os.path.splitext(video)[0] + ".funscript"
+            b.plot, b.debug = None, None
+            b.region, b.zoom = None, None          # each downloaded video is unrelated content
+            b.start, b.duration, b.cache_tag = 0.0, 0.0, ""
+
+            def prog(n, total):
+                if self.online_cancelled:
+                    raise fl.Cancelled()
+                self._online_log(item, f"processing {n}/{total}")
+            try:
+                fl.process(b, progress=prog)
+            except fl.Cancelled:
+                item["stage"] = "cancelled"
+                return
+            except Exception as e:
+                item["stage"] = "failed"
+                item["error"] = str(e)
+                return
+        if item["do_convert"]:
+            if not os.path.exists(os.path.splitext(video)[0] + ".funscript"):
+                item["stage"] = "failed"
+                item["error"] = "no .funscript yet -- enable 'process' or script it first"
+                return
+            item["stage"] = "queued_for_convert"
+            self.online_pending2.append(item)
+        else:
+            item["stage"] = "done"
+
+    def _online_stage2_worker(self):
+        try:
+            while True:
+                try:
+                    item = self.online_pending2.pop(0)
+                except IndexError:
+                    return
+                if self.online_cancelled:
+                    item["stage"] = "cancelled"
+                    continue
+                item["stage"] = "converting"
+                name = f"funautoscripter_iw3_{int(time.time() * 1000)}"
+                item["iw3_container"] = name
+                try:
+                    out_path = iw3.convert_to_3d(item["video"], item["iw3_out"], fmt=item["iw3_fmt"],
+                                                 use_gpu=item["iw3_gpu"], container_name=name,
+                                                 progress=lambda l: self._online_log(item, l))
+                    script = os.path.splitext(item["video"])[0] + ".funscript"
+                    shutil.copy2(script, os.path.splitext(out_path)[0] + ".funscript")
+                    item["stage"] = "done"
+                    self.online_refresh_dirs.add(item["iw3_out"])
+                except Exception as e:
+                    item["stage"] = "cancelled" if self.online_cancelled else "failed"
+                    item["error"] = None if self.online_cancelled else str(e)
+                item["iw3_container"] = None
+        finally:
+            self.online_convert_running = False
+
+    def cancel_online_queue(self):
+        self.online_cancelled = True
+        self.online_pending1.clear()
+        self.online_pending2.clear()
+        for item in self.online_items:
+            if item["stage"] == "downloading" and item.get("proc"):
+                try:
+                    item["proc"].terminate()
+                except Exception:
+                    pass
+            elif item["stage"] == "converting" and item.get("iw3_container"):
+                iw3.cancel_conversion(item["iw3_container"])
+        self.status = "cancelling queue..."
+
+    def _online_refresh_folder(self, dest_dir):
+        """Picks up newly-written files without disturbing whatever the user is currently doing:
+        if dest_dir isn't the folder they have open, switches into it (first item of a session);
+        if it already is, just rescans the file list in place (no forced video reload)."""
+        if self.folder == dest_dir:
+            vids = fl.find_videos(dest_dir, False)
+            marked = {v for v in self.rows if self.is_marked(v)}
+            self.fill_folder(vids, marked)
+        else:
+            self.open_path(dest_dir)
+
+    def _online_queue_text(self):
+        lines = []
+        for i, item in enumerate(self.online_items):
+            name = os.path.basename(item.get("video") or item["url"])
+            line = f"{i + 1}. {name} - {item['stage']}"
+            if item.get("error"):
+                line += f": {item['error']}"
+            lines.append(line)
+        return "\n".join(lines)
 
     # --------------------------------------------------------------- iw3
     def build_iw3_panel(self):
@@ -2765,6 +2956,15 @@ class App:
                 path = os.path.normpath(cur)
         if os.path.isdir(path):
             dpg.set_value("p_iw3_outdir", path)
+
+    def on_online_iw3_outdir(self, sender, app_data):
+        path = os.path.normpath(app_data.get("file_path_name") or "")
+        if not os.path.isdir(path):
+            cur = app_data.get("current_path") or ""   # DPG directory-picker quirk, see on_file
+            if cur and os.path.isdir(cur):
+                path = os.path.normpath(cur)
+        if os.path.isdir(path):
+            dpg.set_value("p_online_iw3_outdir", path)
 
     def start_iw3_convert(self):
         if self.iw3_busy:
@@ -3636,20 +3836,22 @@ class App:
                 self._reload_after_process = None
                 if self.src is not None and self.a.video == path:
                     self.load_video(path)
-        if self.online_busy and dpg.does_item_exist("online_log"):
+        self._maybe_spawn_online_workers()
+        online_active = bool(self.online_pending1 or self.online_pending2
+                             or self.online_stage1_running or self.online_convert_running)
+        if dpg.does_item_exist("online_log") and self.online_lines:
             dpg.set_value("online_log", "\n".join(self.online_lines))
-        if self.online_done is not None:
-            dest, path, err = self.online_done
-            self.online_done = None
-            if err:
-                self.status = f"download failed: {err}"
-                if dpg.does_item_exist("online_status"):
-                    dpg.set_value("online_status", f"failed: {err}")
-            else:
-                self.status = f"downloaded: {os.path.basename(path)}"
-                if dpg.does_item_exist("online_status"):
-                    dpg.set_value("online_status", f"downloaded: {os.path.basename(path)}")
-                self.open_path(dest)
+        if dpg.does_item_exist("online_queue_list") and self.online_items:
+            dpg.set_value("online_queue_list", self._online_queue_text())
+        if dpg.does_item_exist("online_status"):
+            dpg.set_value("online_status", "queue running..." if online_active else
+                          ("idle" if self.online_items else ""))
+        if dpg.does_item_exist("btn_online_cancel"):
+            dpg.configure_item("btn_online_cancel", show=online_active)
+        if self.online_refresh_dirs:
+            for d in list(self.online_refresh_dirs):
+                self._online_refresh_folder(d)
+            self.online_refresh_dirs.clear()
         if self.iw3_busy and dpg.does_item_exist("iw3_log"):
             dpg.set_value("iw3_log", "\n".join(self.iw3_lines))
         if self.iw3_done is not None:

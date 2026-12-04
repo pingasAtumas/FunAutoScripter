@@ -11,7 +11,8 @@ import numpy as np
 import cv2
 import dearpygui.dearpygui as dpg
 import funautoscripter as fl
-from src.gui.utils import (crop_rect, fmt_time, mix, line_theme, make_theme, heat_rgb, hue_rgb,
+from src.gui.utils import (crop_half_rect, post_crop_rect, projection_maps, fmt_time, mix,
+                            line_theme, make_theme, heat_rgb, hue_rgb,
                             nice_step, layout_path, config_path, load_config, OVERLAYS, HEAT)
 from src.gui.config import (CW, CH, PALETTE_RGB, PARAMS, TIPS, TIPS_UI, AXMODES, SEL_MODES,
                             CROPS, OV_H, OV_BAND, CH_COLORS, WINDOWS, THEMES, DEFAULT_THEME,
@@ -169,6 +170,13 @@ class App:
         vz = self.cfg.get("vr_zoom", 0.0)
         if isinstance(vz, (int, float)):
             self.a.vr_zoom = min(max(float(vz), 0.0), 0.5)
+        proj = self.cfg.get("projection")
+        if proj in ("none", "fisheye", "equirect", "hequirect"):
+            self.a.projection = proj
+        for attr, lo, hi in (("in_fov", 100.0, 240.0), ("out_fov", 60.0, 179.0), ("yaw", -180.0, 180.0), ("pitch", -90.0, 90.0)):
+            v = self.cfg.get(attr)
+            if isinstance(v, (int, float)):
+                setattr(self.a, attr, min(max(float(v), lo), hi))
 
     def apply_ui_config(self):
         """Restores widget-only state (overlays, follow cursor, speed, crop)."""
@@ -187,6 +195,12 @@ class App:
             dpg.set_value("p_crop", name)
         if isinstance(c.get("vr_zoom"), (int, float)):
             dpg.set_value("p_vr_zoom", int(round(float(c["vr_zoom"]) * 100)))
+        if c.get("projection") in ("none", "fisheye", "equirect", "hequirect"):
+            dpg.set_value("p_projection", c["projection"])
+        for attr, tag in (("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"), ("yaw", "p_yaw"), ("pitch", "p_pitch")):
+            if isinstance(c.get(attr), (int, float)):
+                dpg.set_value(tag, float(c[attr]))
+        self._update_vr_proj_visibility()
 
     def snapshot_config(self):
         a = self.a
@@ -195,6 +209,11 @@ class App:
             "params": {attr: getattr(a, attr) for _, attr, *_ in PARAMS},
             "crop": crop_name,
             "vr_zoom": getattr(a, "vr_zoom", 0.0),
+            "projection": getattr(a, "projection", "none"),
+            "in_fov": getattr(a, "in_fov", 180.0),
+            "out_fov": getattr(a, "out_fov", 130.0),
+            "yaw": getattr(a, "yaw", 0.0),
+            "pitch": getattr(a, "pitch", 0.0),
             "overlays": {t: bool(dpg.get_value(t)) for t in OVERLAYS},
             "follow_w": float(dpg.get_value("follow_w")),
             "speed": dpg.get_value("p_speed"),
@@ -234,6 +253,9 @@ class App:
     @staticmethod
     def flow_sig(a):
         return {"crop": a.crop, "zoom": a.zoom, "vr_zoom": getattr(a, "vr_zoom", 0.0),
+                "projection": getattr(a, "projection", "none"), "in_fov": getattr(a, "in_fov", 180.0),
+                "out_fov": getattr(a, "out_fov", 130.0), "yaw": getattr(a, "yaw", 0.0),
+                "pitch": getattr(a, "pitch", 0.0),
                 "width": a.width, "cell": a.cell, "fps": a.fps}
 
     def cache_ok(self):
@@ -244,15 +266,20 @@ class App:
         return self.sig["fps"] if self.sig else self.a.fps
 
     def geometry_stale(self):
-        """The selected crop or zoom no longer matches the computed flow."""
-        return self.sig is not None and (self.sig["crop"] != self.a.crop or self.sig["zoom"] != self.a.zoom
-                                         or self.sig.get("vr_zoom", 0.0) != getattr(self.a, "vr_zoom", 0.0))
+        """The selected crop, zoom or VR projection no longer matches the computed flow."""
+        if self.sig is None:
+            return False
+        now = self.flow_sig(self.a)
+        keys = ("crop", "zoom", "vr_zoom", "projection", "in_fov", "out_fov", "yaw", "pitch")
+        return any(now[k] != self.sig.get(k) for k in keys)
 
     def stale_reasons(self):
         if self.sig is None:
             return []
         now = self.flow_sig(self.a)
         names = {"crop": "3D/VR crop", "vr_zoom": "VR edge crop", "zoom": "zoom",
+                 "projection": "VR projection", "in_fov": "lens FOV", "out_fov": "output FOV",
+                 "yaw": "VR yaw", "pitch": "VR pitch",
                  "width": "analysis width", "cell": "cell size", "fps": "analysis fps"}
         return [names[k] for k in names if now[k] != self.sig[k]]
 
@@ -273,6 +300,8 @@ class App:
         a = self.a
         a.crop, a.vr_zoom, a.zoom = params["crop"], params["vr_zoom"], params["zoom"]
         a.width, a.cell, a.fps = params["width"], params["cell"], params["fps"]
+        a.projection, a.in_fov, a.out_fov = params["projection"], params["in_fov"], params["out_fov"]
+        a.yaw, a.pitch = params["yaw"], params["pitch"]
         if dpg.does_item_exist("p_crop"):
             name = next((k for k, v in CROPS.items() if v == a.crop), "full video")
             dpg.set_value("p_crop", name)
@@ -280,6 +309,12 @@ class App:
         if dpg.does_item_exist("p_vr_zoom"):
             dpg.set_value("p_vr_zoom", int(round(a.vr_zoom * 100)))
             dpg.configure_item("p_vr_zoom", show=is_vr)
+        if dpg.does_item_exist("p_projection"):
+            dpg.set_value("p_projection", a.projection)
+        for attr, tag in (("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"), ("yaw", "p_yaw"), ("pitch", "p_pitch")):
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, getattr(a, attr))
+        self._update_vr_proj_visibility()
         if dpg.does_item_exist("p_width"):
             dpg.set_value("p_width", a.width)
         if dpg.does_item_exist("p_cell"):
@@ -461,11 +496,23 @@ class App:
 
     def _restore_cache_params(self, a):
         """Read flow parameters from an existing cache and apply them to `a` and the UI sliders."""
-        vr_zoom = fl.read_cache_vr_zoom(a)
-        if vr_zoom != getattr(a, "vr_zoom", 0.0):
-            a.vr_zoom = vr_zoom
+        params = fl.read_cache_flow_params(a)
+        if params is None:
+            return
+        if params["vr_zoom"] != getattr(a, "vr_zoom", 0.0):
+            a.vr_zoom = params["vr_zoom"]
             if dpg.does_item_exist("p_vr_zoom"):
-                dpg.set_value("p_vr_zoom", int(round(vr_zoom * 100)))
+                dpg.set_value("p_vr_zoom", int(round(a.vr_zoom * 100)))
+        changed = False
+        for attr, tag in (("projection", "p_projection"), ("in_fov", "p_in_fov"), ("out_fov", "p_out_fov"),
+                          ("yaw", "p_yaw"), ("pitch", "p_pitch")):
+            if params[attr] != getattr(a, attr, None):
+                setattr(a, attr, params[attr])
+                changed = True
+                if dpg.does_item_exist(tag):
+                    dpg.set_value(tag, params[attr])
+        if changed:
+            self._update_vr_proj_visibility()
 
     def _read_funscript_pts(self, path):
         """Return [(ms, pos), ...] from a .funscript file, or None on failure."""
@@ -949,13 +996,30 @@ class App:
     def build_category_content(self, idx):
         name, groups = CATEGORIES[idx]
         if name == "VR / 3D":
-            dpg.add_text("3D/VR Crop")
+            dpg.add_text("3D Crop (stereo half)")
             dpg.add_combo(list(CROPS), default_value=next((k for k, v in CROPS.items() if v == self.a.crop), "full video"),
                          width=200, tag="p_crop", callback=self.on_crop)
             is_vr = self.a.crop in ("left", "right", "top", "bottom")
             dpg.add_slider_int(label="VR edge crop %", tag="p_vr_zoom", min_value=0, max_value=50,
                                default_value=int(round(getattr(self.a, "vr_zoom", 0.0) * 100)),
                                width=170, show=is_vr, callback=self.on_vr_zoom)
+            dpg.add_spacer(height=6)
+            dpg.add_text("VR projection (lens/map correction)")
+            proj = getattr(self.a, "projection", "none") or "none"
+            dpg.add_combo(["none", "fisheye", "equirect", "hequirect"], default_value=proj,
+                         width=200, tag="p_projection", callback=self.on_projection)
+            dpg.add_slider_float(label="lens FOV (deg)", tag="p_in_fov", min_value=100.0, max_value=240.0,
+                                 format="%.0f", default_value=getattr(self.a, "in_fov", 180.0),
+                                 width=170, show=proj == "fisheye", callback=self.on_in_fov)
+            dpg.add_slider_float(label="output FOV (deg)", tag="p_out_fov", min_value=60.0, max_value=179.0,
+                                 format="%.0f", default_value=getattr(self.a, "out_fov", 130.0),
+                                 width=170, show=proj != "none", callback=self.on_out_fov)
+            dpg.add_slider_float(label="yaw (deg)", tag="p_yaw", min_value=-180.0, max_value=180.0,
+                                 format="%.0f", default_value=getattr(self.a, "yaw", 0.0),
+                                 width=170, show=proj != "none", callback=self.on_yaw)
+            dpg.add_slider_float(label="pitch (deg)", tag="p_pitch", min_value=-90.0, max_value=90.0,
+                                 format="%.0f", default_value=getattr(self.a, "pitch", 0.0),
+                                 width=170, show=proj != "none", callback=self.on_pitch)
             return
         if name == "Presets":
             self.txt("muted", "", tag="preset_info", wrap=0)
@@ -1804,6 +1868,40 @@ class App:
     def on_vr_zoom(self, sender, value):
         self._record_slider(sender, "vr_zoom", "%.0f")
         self.a.vr_zoom = value / 100.0
+        self.dirty_view = True
+
+    def _update_vr_proj_visibility(self):
+        proj = getattr(self.a, "projection", "none") or "none"
+        if dpg.does_item_exist("p_in_fov"):
+            dpg.configure_item("p_in_fov", show=proj == "fisheye")
+        for tag in ("p_out_fov", "p_yaw", "p_pitch"):
+            if dpg.does_item_exist(tag):
+                dpg.configure_item(tag, show=proj != "none")
+
+    def on_projection(self, sender, value):
+        self._record_slider(sender)
+        self.a.projection = value
+        self._update_vr_proj_visibility()
+        self.dirty_view = True
+
+    def on_in_fov(self, sender, value):
+        self._record_slider(sender)
+        self.a.in_fov = value
+        self.dirty_view = True
+
+    def on_out_fov(self, sender, value):
+        self._record_slider(sender)
+        self.a.out_fov = value
+        self.dirty_view = True
+
+    def on_yaw(self, sender, value):
+        self._record_slider(sender)
+        self.a.yaw = value
+        self.dirty_view = True
+
+    def on_pitch(self, sender, value):
+        self._record_slider(sender)
+        self.a.pitch = value
         self.dirty_view = True
 
     def on_speed(self, sender, value):
@@ -3263,12 +3361,21 @@ class App:
         zoom_mode = self.mode == "zoom"
         ci = self.chapter_at(self.t)
         zoom_now = a.zoom if ci == self.active else self.chapters[ci]["zoom"]
-        x, y, w, h = crop_rect(a.crop, zoom_now, self.src.sw, self.src.sh,
-                               use_zoom=not zoom_mode, vr_zoom=getattr(a, "vr_zoom", 0.0))
         frame = self.src.get(self.t)
         if frame is None:
             return
-        crop = frame[y:y + h, x:x + w]
+        hx, hy, hw, hh = crop_half_rect(a.crop, self.src.sw, self.src.sh)
+        half = frame[hy:hy + hh, hx:hx + hw]
+        projection = getattr(a, "projection", "none") or "none"
+        if projection != "none":
+            maps = projection_maps(hw, hh, projection, getattr(a, "in_fov", 180.0), getattr(a, "out_fov", 130.0),
+                                   getattr(a, "yaw", 0.0), getattr(a, "pitch", 0.0))
+            if maps is not None:
+                half = cv2.remap(half, maps[0], maps[1], interpolation=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT)
+        x, y, w, h = post_crop_rect(a.crop, zoom_now, half.shape[1], half.shape[0],
+                                    use_zoom=not zoom_mode, vr_zoom=getattr(a, "vr_zoom", 0.0))
+        crop = half[y:y + h, x:x + w]
         s = min(CW / w, CH / h)
         fw, fh = max(2, int(w * s)), max(2, int(h * s))
         img = cv2.resize(crop, (fw, fh), interpolation=cv2.INTER_AREA)

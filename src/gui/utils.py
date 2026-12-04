@@ -1,8 +1,11 @@
 """GUI utilities: colours, layout paths, config I/O, theme building."""
 import json
+import math
 import os
+from functools import lru_cache
 
 import dearpygui.dearpygui as dpg
+import numpy as np
 
 import funautoscripter as fl
 
@@ -13,8 +16,9 @@ OVERLAYS = ("ly_roi", "ly_cand", "ly_heat", "ly_mag", "ly_per", "ly_axis")
 HEAT = [(0.0, (28, 38, 92)), (0.2, (36, 96, 200)), (0.45, (36, 190, 140)), (0.7, (240, 210, 60)), (1.0, (235, 60, 50))]
 
 
-def crop_rect(crop, zoom, sw, sh, use_zoom=True, vr_zoom=0.0):
-    """Rectangle (x, y, w, h) of the original video that the engine analyses. Mirrors decode_cmd."""
+def crop_half_rect(crop, sw, sh):
+    """Rectangle (x, y, w, h) of just the --crop/--sbs/--tb half, before any VR projection
+    correction, --vr-zoom or --zoom. Mirrors crop_filter() in flow.py."""
     x, y, w, h = 0, 0, sw, sh
     spec = crop
     if spec == "left":
@@ -27,6 +31,13 @@ def crop_rect(crop, zoom, sw, sh, use_zoom=True, vr_zoom=0.0):
         y, h = sh // 2, sh // 2
     elif spec:
         w, h, x, y = (int(v) for v in spec.split(":"))
+    return x, y, w, h
+
+
+def post_crop_rect(crop, zoom, w, h, use_zoom=True, vr_zoom=0.0):
+    """--vr-zoom + --zoom rectangle (x, y, w, h) within an image of size (w, h) that is already the
+    crop/sbs/tb half (and already VR-projection-corrected, if any). Mirrors the tail of decode_cmd()."""
+    x, y = 0, 0
     if vr_zoom and crop in ("left", "right", "top", "bottom"):
         p = min(max(float(vr_zoom), 0.0), 0.49)
         x, y = x + int(w * p), y + int(h * p)
@@ -36,6 +47,50 @@ def crop_rect(crop, zoom, sw, sh, use_zoom=True, vr_zoom=0.0):
         x, y = x + int(w * zx0), y + int(h * zy0)
         w, h = max(2, int(w * (zx1 - zx0))), max(2, int(h * (zy1 - zy0)))
     return x, y, w, h
+
+
+@lru_cache(maxsize=8)
+def projection_maps(w, h, projection, in_fov, out_fov, yaw, pitch):
+    """cv2.remap maps approximating ffmpeg's v360 fisheye/equirect/hequirect -> flat unprojection,
+    for the GUI live preview only (the real correction for analysis runs through ffmpeg's v360
+    filter in decode_cmd). Not required to be pixel-identical to ffmpeg's output, only to look
+    right so the user can aim yaw/pitch and place the zoom rectangle. Memoized: recomputed only
+    when a parameter actually changes, not per displayed frame.
+    Returns (map_x, map_y) float32 arrays sized (h, w), or None if projection is "none"."""
+    if projection == "none" or w <= 0 or h <= 0:
+        return None
+    h_fov = math.radians(out_fov)
+    v_fov = math.radians(min(out_fov * h / w, 179.0))
+    px = (np.arange(w, dtype=np.float32) + 0.5) / w * 2 - 1
+    py = (np.arange(h, dtype=np.float32) + 0.5) / h * 2 - 1
+    ax = px * math.tan(h_fov / 2)
+    ay = py * math.tan(v_fov / 2)
+    AX, AY = np.meshgrid(ax, ay)
+    AZ = np.ones_like(AX)
+    norm = np.sqrt(AX * AX + AY * AY + AZ * AZ)
+    dx, dy, dz = AX / norm, AY / norm, AZ / norm
+
+    # Look direction: pitch around X, then yaw around Y (approximation of ffmpeg's yaw/pitch rotation).
+    cp, sp = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+    dy2, dz2 = dy * cp - dz * sp, dy * sp + dz * cp
+    cy_, sy_ = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    dx3, dz3 = dx * cy_ + dz2 * sy_, -dx * sy_ + dz2 * cy_
+    dy3 = dy2
+
+    cx, cyc = w / 2.0, h / 2.0
+    if projection == "fisheye":
+        theta = np.arccos(np.clip(dz3, -1.0, 1.0))
+        phi = np.arctan2(dy3, dx3)
+        r = theta / (math.radians(in_fov) / 2)
+        map_x = (cx + r * (w / 2.0) * np.cos(phi)).astype(np.float32)
+        map_y = (cyc + r * (h / 2.0) * np.sin(phi)).astype(np.float32)
+    else:
+        lon = np.arctan2(dx3, dz3)
+        lat = np.arcsin(np.clip(-dy3, -1.0, 1.0))
+        lon_span = math.pi if projection == "hequirect" else 2 * math.pi
+        map_x = ((lon / lon_span + 0.5) * w).astype(np.float32)
+        map_y = ((0.5 - lat / math.pi) * h).astype(np.float32)
+    return map_x, map_y
 
 
 def fmt_time(t):

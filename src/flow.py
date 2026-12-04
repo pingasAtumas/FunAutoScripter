@@ -79,14 +79,15 @@ def parse_zoom(spec):
     return x0, y0, x1, y1
 
 
-CACHE_VERSION = 3
+CACHE_VERSION = 2
 
 
 def cache_key(a, sw, sh):
     # Only things that change the flow itself belong here. If you add a stage 1
     # parameter, add it to this list, otherwise the cache goes stale silently.
-    # Optional fields collapse into one dict so the key shape never depends on which
-    # ones are set (a fixed shape keeps read_cache_flow_params() unambiguous).
+    # Optional fields collapse into one dict, appended only when at least one of them
+    # is non-default, so a video that uses none of them gets the exact same key as
+    # before they existed (no cache invalidation for anyone not using these features).
     opt = {}
     vr_zoom = getattr(a, "vr_zoom", 0.0) or 0.0
     if vr_zoom:
@@ -98,7 +99,9 @@ def cache_key(a, sw, sh):
         opt["out_fov"] = getattr(a, "out_fov", 130.0)
         opt["yaw"] = getattr(a, "yaw", 0.0)
         opt["pitch"] = getattr(a, "pitch", 0.0)
-    base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop, opt]
+    base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop]
+    if opt:
+        base.append(opt)
     base += [a.zoom, a.start, a.duration]
     return json.dumps(base)
 
@@ -489,12 +492,20 @@ def read_cache_flow_params(a):
             z = np.load(cp, allow_pickle=False)
             key = json.loads(str(z["key"]))
             # key: [version, size, sw, sh, width, cell, fps, crop, opt, zoom, start, dur]
-            # opt is a dict of optional stage-1 fields (vr_zoom, projection, in_fov, out_fov, yaw, pitch),
-            # only present when non-default. Fixed shape (always len 12) since CACHE_VERSION 3.
-            if len(key) != 12 or not isinstance(key[8], dict):
+            # opt (optional stage-1 fields: vr_zoom, projection, in_fov, out_fov, yaw, pitch) is only
+            # present when at least one is non-default, so three generations of key exist:
+            #   len 11: no opt at all (zoom at [8])
+            #   len 12, key[8] is a dict: current scheme (zoom at [9])
+            #   len 12, key[8] is a float: pre-projection scheme, bare vr_zoom (zoom at [9])
+            if len(key) == 11:
+                opt, zoom = {}, key[8]
+            elif len(key) == 12 and isinstance(key[8], dict):
+                opt, zoom = key[8], key[9]
+            elif len(key) == 12:
+                opt, zoom = {"vr_zoom": float(key[8])}, key[9]
+            else:
                 _PARAMS_CACHE[mk] = None
                 continue
-            opt = key[8]
             params = {
                 "width": int(key[4]), "cell": int(key[5]), "fps": int(key[6]), "crop": key[7],
                 "vr_zoom": float(opt.get("vr_zoom", 0.0)),
@@ -503,7 +514,7 @@ def read_cache_flow_params(a):
                 "out_fov": float(opt.get("out_fov", 130.0)),
                 "yaw": float(opt.get("yaw", 0.0)),
                 "pitch": float(opt.get("pitch", 0.0)),
-                "zoom": key[9],
+                "zoom": zoom,
             }
             _PARAMS_CACHE[mk] = params
             return params

@@ -7,8 +7,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 - Added CLAUDE.md rules: document hierarchically with a README per folder/module, keep all docs in sync with the project's actual state, and provide a way to test whenever developing something new.
 - Fixed README.md: removed references to a `tests/` test suite that was documented but never existed in the repo, and corrected the "VR180 fisheye distortion — not corrected" limitation (fixed by `--projection`, see above).
 - Added `--projection {fisheye,equirect,hequirect}` with `--in-fov`/`--out-fov`/`--yaw`/`--pitch`: real VR lens/map distortion correction via ffmpeg's `v360` filter, independent of `--sbs`/`--tb`/`--crop`. Fixes #7.
-- Cache key format changed to a fixed-shape layout (`CACHE_VERSION` 2 → 3); existing flow caches recompute once.
 - Corrected `--vr-zoom`'s help text, which incorrectly claimed to remove fisheye distortion (it is a simple edge trim).
+- Fixed a cache-invalidation bug from the first draft of this feature: the cache key briefly always included an extra field regardless of whether any VR option was used, which would have forced every existing flow cache (VR or not) to recompute once. Fixed so the key is byte-identical to before this feature for anyone not using `--vr-zoom`/`--projection` — no unnecessary recompute.
 - GUI: added "VR projection" controls (combo + lens FOV / output FOV / yaw / pitch sliders) in the VR / 3D category, separate from the 3D stereo crop combo, with a live-preview `cv2.remap` approximation so yaw/pitch/FOV changes are visible immediately in the video preview.
 
 ## v2.1.2 - 2026-11-24

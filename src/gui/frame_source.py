@@ -18,9 +18,22 @@ class FrameSource:
     sw/sh reflect the downscaled dimensions.
     """
 
+    @staticmethod
+    def _open(path):
+        """Opens the video, requesting hardware decode if OpenCV/the system support it (falls back
+        to software silently otherwise — this is just for preview playback speed on large/VR
+        sources, correctness never depends on it)."""
+        try:
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, (cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY))
+            if cap.isOpened():
+                return cap
+        except Exception:
+            pass
+        return cv2.VideoCapture(path)
+
     def __init__(self, path):
         self._path = path
-        self.cap = cv2.VideoCapture(path)
+        self.cap = self._open(path)
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
         full_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         full_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -53,7 +66,7 @@ class FrameSource:
     # ------------------------------------------------------------------
     def _do_seek(self, idx):
         """Background thread: open a fresh cap, seek, decode one frame."""
-        cap2 = cv2.VideoCapture(self._path)
+        cap2 = self._open(self._path)
         cap2.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, f = cap2.read()
         if ok and self._seek_wanted == idx:

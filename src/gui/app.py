@@ -3411,6 +3411,15 @@ class App:
         half = frame[hy:hy + hh, hx:hx + hw]
         projection = getattr(a, "projection", "none") or "none"
         if projection != "none":
+            # Mirrors decode_cmd()'s pre-v360 downscale exactly, so the preview shows the same
+            # resolution/detail tradeoff --projection-prescale actually produces in the analysis,
+            # not just a cheaper approximation of it.
+            prescale = getattr(a, "projection_prescale", fl.PROJECTION_PRESCALE)
+            pre_w = min(hw, int(prescale)) if prescale > 0 else hw
+            if pre_w < hw:
+                pre_h = max(2, int(round(pre_w * hh / hw)))
+                half = cv2.resize(half, (pre_w, pre_h), interpolation=cv2.INTER_AREA)
+                hw, hh = pre_w, pre_h
             maps = projection_maps(hw, hh, projection, getattr(a, "in_fov", 180.0), getattr(a, "out_fov", 130.0),
                                    getattr(a, "yaw", 0.0), getattr(a, "pitch", 0.0))
             if maps is not None:

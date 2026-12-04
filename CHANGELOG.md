@@ -4,7 +4,6 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
-- GUI: up/down arrows now jump to the next/previous funscript keyframe, using the computed result or a loaded `.funscript`'s keyframes (Ctrl+up/down still nudges the last-touched slider).
 - Added CLAUDE.md rules: document hierarchically with a README per folder/module, keep all docs in sync with the project's actual state, and provide a way to test whenever developing something new.
 - Fixed README.md: removed references to a `tests/` test suite that was documented but never existed in the repo, and corrected the "VR180 fisheye distortion — not corrected" limitation (fixed by `--projection`, see above).
 - Added `--projection {fisheye,equirect,hequirect}` with `--in-fov`/`--out-fov`/`--yaw`/`--pitch`: real VR lens/map distortion correction via ffmpeg's `v360` filter, independent of `--sbs`/`--tb`/`--crop`. Fixes #7.
@@ -12,6 +11,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 - GUI: added "VR projection" controls (combo + lens FOV / output FOV / yaw / pitch / pre-remap resolution sliders) in the VR / 3D category, separate from the 3D stereo crop combo, with a live-preview `cv2.remap` approximation so yaw/pitch/FOV changes are visible immediately in the video preview.
 - Added `--projection-prescale` (default 1280px): `v360` remaps every pixel, so it's much slower on high-resolution VR sources; this bounds the resolution fed into it before the remap (~3.7x faster at the default on a 3840x1920 test source, more on larger sources). `--projection` runs are still slower than videos that don't use it — it's real geometric correction, not free.
 - Fixed a cache-invalidation bug from the first draft of this feature: the cache key briefly always included an extra field regardless of whether any VR option was used, which would have forced every existing flow cache (VR or not) to recompute once. Fixed so the key is byte-identical to before this feature for anyone not using `--vr-zoom`/`--projection` — no unnecessary recompute.
+- GUI: up/down arrows now jump to the next/previous funscript keyframe, using the computed result or a loaded `.funscript`'s keyframes (Ctrl+up/down still nudges the last-touched slider).
+- GUI: `FrameSource` now requests hardware decode when available (helps playback/scrubbing on large 4K/8K sources), and the VR projection live preview downscales to `--projection-prescale` before the remap, same as the real analysis, so the slider's effect on quality/speed is directly visible in the preview rather than only in the final result.
 
 ## v2.1.2 - 2026-11-24
 

@@ -10,6 +10,7 @@ Built on classical optical flow (OpenCV Farneback). No AI, no neural networks, n
 
 - Python 3 with numpy, scipy, opencv-python-headless, matplotlib (only for `--plot`)
 - ffmpeg (system)
+- `yt-dlp` (system, optional) — only needed for the GUI's "Online" window (download a video from a URL)
 - NixOS: use `nix-shell` (see `shell.nix`)
 
 ## Usage
@@ -37,6 +38,7 @@ python funautoscripter.py folder/ --recursive --overwrite
 - **Parallel processing** — `--jobs N` splits long videos into chunks processed in parallel threads
 - **Chapter system** — split a video into chapters with different zoom/region settings via `--chapters`
 - **GUI** — `funautoscripter_gui.py` (DearPyGui) with live parameter sliders, timeline, video preview and batch mode
+- **Load from URL** — the GUI's Online window downloads a video from a URL with `yt-dlp` and queues it in the open folder, ready to process like any local file
 - **Parameter tuning** — `tune.py` optimises signal parameters against a folder of reference funscripts using Gauss-Newton / Levenberg-Marquardt; outputs a GUI preset directly
 
 ## Key Parameters

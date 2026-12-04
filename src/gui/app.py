@@ -14,6 +14,7 @@ import funautoscripter as fl
 from src.gui.utils import (crop_half_rect, post_crop_rect, projection_maps, fmt_time, mix,
                             line_theme, make_theme, heat_rgb, hue_rgb,
                             nice_step, layout_path, config_path, load_config, OVERLAYS, HEAT)
+from src.gui import online
 from src.gui.config import (CW, CH, PALETTE_RGB, PARAMS, TIPS, TIPS_UI, AXMODES, SEL_MODES,
                             CROPS, OV_H, OV_BAND, CH_COLORS, WINDOWS, THEMES, DEFAULT_THEME,
                              PRESET_ATTRS, PARAM_BY_ATTR, BUILTIN_PRESETS, BOOT_ATTRS, CATEGORIES,
@@ -98,6 +99,8 @@ class App:
         self.rows = []
         self.folder = None
         self.bulk_done = False
+        self.online_busy = False
+        self.online_done = None    # (dest_dir, path, error) set by online_download_run, consumed in tick()
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -720,6 +723,8 @@ class App:
             self.build_params()
         with self.win("w_folder", shown):
             self.build_folder_panel()
+        with self.win("w_online", shown):
+            self.build_online_panel()
         with self.win("w_tl", shown, no_scrollbar=True):
             self.build_timeline()
 
@@ -949,6 +954,7 @@ class App:
             "w_params": (vw, y1, pw, rh + vidctrl_h),
             "w_chapters": (vw + pw, y1, iw, rh + vidctrl_h),
             "w_folder": (max(0, W - 330), y1, 330, rh + vidctrl_h),
+            "w_online": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_ov": (0, y1 + rh + vidctrl_h, W, ov_h),
             "w_tl": (0, y1 + rh + vidctrl_h + ov_h, W, max(200, H - (y1 + rh + vidctrl_h + ov_h))),
         }
@@ -2656,6 +2662,45 @@ class App:
             self.status = "chapters: " + ("cancelled" if cancelled else (f"{len(failed)} failed" if failed else "all flows ready"))
             self.chap_done = True
 
+    # ------------------------------------------------------------- online
+    def build_online_panel(self):
+        self.txt("head", "Online")
+        if not online.yt_dlp_available():
+            self.txt("warn", "yt-dlp not found on PATH — install it, or add pkgs.yt-dlp to shell.nix, "
+                             "to use this.", wrap=320)
+        dpg.add_input_text(label="video URL", tag="p_online_url", width=260, hint="https://...")
+        dpg.add_button(label="Download and queue", tag="btn_online_dl", width=-1,
+                       callback=lambda: self.start_online_download())
+        self.txt("muted", "", tag="online_status", wrap=320)
+
+    def start_online_download(self):
+        if self.online_busy:
+            return
+        url = (dpg.get_value("p_online_url") or "").strip()
+        if not url:
+            self.status = "enter a video URL first"
+            return
+        if not online.yt_dlp_available():
+            self.status = "yt-dlp not found on PATH"
+            return
+        dest = self.folder or (os.path.dirname(self.a.video) if self.a.video else None)
+        if not dest:
+            dpg.show_item("dlg_dir")
+            self.status = "choose a destination folder, then click Download and queue again"
+            return
+        self.online_busy = True
+        dpg.set_value("online_status", "starting download...")
+        threading.Thread(target=self.online_download_run, args=(url, dest), daemon=True).start()
+
+    def online_download_run(self, url, dest):
+        try:
+            path = online.download_video(url, dest, progress=lambda line: setattr(self, "status", line[-200:]))
+            self.online_done = (dest, path, None)
+        except Exception as e:
+            self.online_done = (dest, None, str(e))
+        finally:
+            self.online_busy = False
+
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
         self.txt("head", "Folder")
@@ -3470,6 +3515,18 @@ class App:
                 self._reload_after_process = None
                 if self.src is not None and self.a.video == path:
                     self.load_video(path)
+        if self.online_done is not None:
+            dest, path, err = self.online_done
+            self.online_done = None
+            if err:
+                self.status = f"download failed: {err}"
+                if dpg.does_item_exist("online_status"):
+                    dpg.set_value("online_status", f"failed: {err}")
+            else:
+                self.status = f"downloaded: {os.path.basename(path)}"
+                if dpg.does_item_exist("online_status"):
+                    dpg.set_value("online_status", f"downloaded: {os.path.basename(path)}")
+                self.open_path(dest)
         dpg.configure_item("btn_cancel", show=self.flowing or self.bulk)
         self.handle_mouse()
         self._update_vplot_letterbox()

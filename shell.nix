@@ -29,7 +29,7 @@ let
   ];
 in
 pkgs.mkShell {
-  packages = [ pkgs.ffmpeg python pkgs.clinfo pkgs.ocl-icd ]
+  packages = [ pkgs.ffmpeg python pkgs.clinfo pkgs.ocl-icd pkgs.yt-dlp ]
     ++ pkgs.lib.optional (!hasDpg) py.pkgs.pip;
 
   shellHook = ''

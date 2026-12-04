@@ -26,7 +26,7 @@ src/
 
 - No AI. No neural networks, YOLO, PyTorch, ONNX or downloaded models. This is a hard requirement, not a preference.
 - CPU only. Must run well without a GPU.
-- Minimal dependencies: numpy, scipy, opencv, matplotlib (only for `--plot`) and system ffmpeg. GUI adds DearPyGui.
+- Minimal dependencies: numpy, scipy, opencv, matplotlib (only for `--plot`) and system ffmpeg. GUI adds DearPyGui. The GUI's Online window optionally also uses system `yt-dlp` (see below) — optional, nothing else depends on it.
 - The system is NixOS. Use `nix-shell` (see `shell.nix`), never global `pip install`.
 - User-facing text (logs, help, new comments) must be in English.
 - Document everything, hierarchically, so a person can understand the app and any change to it without reading the code:
@@ -153,6 +153,7 @@ Interface notes from the last revision:
 - Themes: Dark, Light, Night blue, High contrast and Amber, derived from background/text/highlight in `THEMES`. The choice is saved in `gui.json`.
 - Dockable windows: each module is a DearPyGui window with docking (Windows menu to show/hide, "reset layout" clears the layout). Layout is stored in `layout.ini` next to `gui.json` (changes with `FUNAUTOSCRIPTER_CONFIG`). The ini is indexed by window label (`use_internal_label=False`). With `init_file` DPG ignores position and size given at creation, so on first run `apply_default_layout` positions windows after 4 frames.
 - Timeline overview: strip with coloured velocity (blue slow to red fast), position envelope, chapter bands and red lines where direction inverts. Click or drag to navigate, click a band to activate that chapter. Other chapters use their flow caches and are only recalculated when the GUI has been idle for 0.8 s.
+- Online window (`src/gui/online.py`, hidden by default, Windows menu to show): paste a video URL and "Download and queue" runs `yt-dlp` into the open folder (or the current video's folder, or prompts for one if neither is set), then reopens that folder so the new file appears in the list like any local video — no special-cased "online video" state elsewhere. `yt-dlp` is an optional system dependency (like ffmpeg), only needed for this window; `yt_dlp_available()` checks `PATH` and the panel tells you if it's missing instead of failing confusingly. Downloads run in a background thread (the usual pattern: it only sets plain attributes — `self.status`, `self.online_done` — and `tick()` does the actual `open_path()` on the main thread). This only downloads and queues; it does not infer a title, performers or tags (no-AI rule) and does not post anywhere.
 
 Automatic chapters (`detect_chapters`, on by default):
 

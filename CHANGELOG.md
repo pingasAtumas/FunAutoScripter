@@ -4,6 +4,10 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+## v2.3.3 - 2026-12-05
+
+- Fixed: `--hwaccel` could silently decode entirely on CPU with the GPU idle, for some codecs. Root cause: it requested `-hwaccel auto`, which only accelerates whichever decoder ffmpeg happens to pick for the codec -- for AV1, ffmpeg's default pick is `libdav1d`, a CPU-only decoder with no hardware path, so `auto` never got a chance to accelerate anything (confirmed via ffmpeg's own decoder-selection log). `decode_cmd()` (`src/flow.py`) now requests `-hwaccel cuda` explicitly when `nvidia-smi` is found, which makes ffmpeg pick a hardware-capable decoder for the codec up front; other systems still get `-hwaccel auto`. Measured on a 4320x2160 AV1 clip: ~5x less CPU time (18.7s vs 92.3s for 2000 frames) and faster overall (31.7s vs 47.8s real time).
+
 ## v2.3.2 - 2026-12-05
 
 - Fixed: any subprocess call to a system binary we don't bundle (yt-dlp, docker, clinfo, nvidia-smi) could crash with an OpenSSL symbol-version error on import (e.g. yt-dlp's `from yt_dlp import main` failing with a `libcrypto.so.3`/OpenSSL mismatch). Root cause: the released GitHub PyInstaller `--onefile` binaries set `LD_LIBRARY_PATH` to their extraction temp dir at startup so their own bundled shared libraries resolve (including a bundled libcrypto/libssl pulled in by Python's `ssl` module, built against whatever OpenSSL the CI image had) -- that variable is inherited by every child process, and a system binary's dynamic linker searches it *before* its own RPATH/RUNPATH, so it can load our bundled libcrypto instead of its own and crash. The dev nix-shell has the same hazard for an unrelated reason (`LD_LIBRARY_PATH` exported for DearPyGui's OpenGL/X11 needs, see `shell.nix`). Added `external_env()` (`src/flow.py`) and now pass it to every subprocess spawning ffmpeg/ffprobe/clinfo/nvidia-smi (`src/flow.py`, `src/debug.py`) and yt-dlp/docker (`src/gui/online.py`, `src/gui/iw3.py`) -- none of these external tools need `LD_LIBRARY_PATH`, so it's simply not passed down to them.

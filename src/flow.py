@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import shutil
 import subprocess
 import threading
 import sys
@@ -20,6 +21,21 @@ def _ff_bin(name):
     if getattr(sys, "frozen", False):
         return os.path.join(sys._MEIPASS, name)
     return name
+
+
+def _hwaccel_mode():
+    """ffmpeg -hwaccel value to use when the user just asked for "hardware if available".
+
+    "-hwaccel auto" sounds like it means this, but it isn't: it only accelerates whichever
+    decoder ffmpeg happens to pick for the codec, and for some codecs (confirmed: AV1, where
+    ffmpeg's default pick is libdav1d, a CPU-only decoder with no hardware path at all) that
+    pick has nothing to do with hardware availability -- so auto silently runs full software
+    decode even with a capable GPU sitting idle. Requesting "cuda" explicitly instead makes
+    ffmpeg pick a hardware-capable decoder for the codec up front (its own log then shows
+    "Selecting decoder ... because of requested hwaccel method cuda"). If decode still can't
+    use the GPU for a given stream, ffmpeg falls back to software on its own either way, so
+    this is strictly better on an NVIDIA system and shouldn't be requested on any other."""
+    return "cuda" if shutil.which("nvidia-smi") else "auto"
 
 
 def external_env():
@@ -188,7 +204,7 @@ def decode_cmd(a, color=False):
     cmd = [_ff_bin("ffmpeg"), "-v", "error", "-nostdin"]
     hw = getattr(a, "hwaccel", None)
     if hw:
-        cmd += ["-hwaccel", "auto" if hw is True else str(hw)]    # use hardware if available, fall back to software
+        cmd += ["-hwaccel", _hwaccel_mode() if hw is True else str(hw)]
     if a.start:
         cmd += ["-ss", str(a.start)]
     cmd += ["-i", a.video]

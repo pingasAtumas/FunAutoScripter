@@ -102,22 +102,27 @@ class App:
         self.bulk_done = False
         # Online queue: self.online_items holds every item ever added this session, in order, for
         # display; items are dicts mutated in place as they move through stages, so the display
-        # always reflects current state. online_pending1/2 hold references to the same dicts and
-        # are just FIFO work lists for the stage-1/stage-2 worker pools to pop from.
+        # always reflects current state. online_pending1 holds references to the same dicts and
+        # is just a FIFO work list for the stage-1 worker pool to pop from.
         self.online_items = []
         self.online_pending1 = []       # stage 1 (download [+ process]), concurrency = p_online_parallel
-        self.online_pending2 = []       # stage 2 (3D conversion), concurrency 1, always
         self.online_stage1_running = 0
-        self.online_convert_running = False
         self.online_cancelled = False
-        self._online_item_count = 0     # last-seen len(online_items), to auto-scroll only on growth
-        self.online_refresh_dirs = set()
+        self._online_row_count = 0      # rows already built in the online queue display
+        self.refresh_dirs = set()       # folder views to rescan once a worker writes into them
         self._online_cv_old_threads = None
-        self.iw3_busy = False
-        self.iw3_done = None       # (out_dir, path, error) set by iw3_convert_run, consumed in tick()
-        self.iw3_lines = []        # last N lines of iw3's own output, pushed to "iw3_log" each tick
-        self.iw3_container = None  # name of the currently running docker container, for cancel_iw3()
+        # 3D conversion queue: shared by the Online window ("convert to 3D after processing"),
+        # the Folder window ("Queue selected for 3D") and the 3D Conversion window's own picker --
+        # one GPU/Docker-bound worker, concurrency always 1. self.iw3_items holds every item ever
+        # queued this session (display); self.iw3_pending is the FIFO work list. An online_items
+        # entry that gets converted carries a reference to its iw3_items entry ("iw3_ref") so its
+        # row can show live conversion status; the iw3 worker mirrors stage/detail/error back onto
+        # it (_sync_online_from_iw3) so neither side needs special-case rendering for the other.
+        self.iw3_items = []
+        self.iw3_pending = []
+        self.iw3_queue_running = False
         self.iw3_cancelled = False
+        self._iw3_row_count = 0
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -463,14 +468,15 @@ class App:
             a.axis = str(float(getattr(a, "axis_angle", 90.0)))
         t0 = time.time()
         dbg = []
-        r = fl.compute(a, dx, dy, mag, dbg, a2=fl.build_a2(a))
-        self.pending = self.derive(a, r, dbg, mag)
+        energy = fl.energy_for(a) if a.axis_ref == "audio" else None
+        r = fl.compute(a, dx, dy, mag, dbg, a2=fl.build_a2(a), energy=energy)
+        self.pending = self.derive(a, r, dbg, mag, energy)
         self.compute_ms = (time.time() - t0) * 1000.0
         elapsed = time.time() - self.prog_t0
         self.status = f"ready  (done in {elapsed:.1f} s)"
         self.need_ov = True
 
-    def derive(self, a, r, dbg, mag):
+    def derive(self, a, r, dbg, mag, energy=None):
         v, windows = r["v"], r["windows"]
         T, fps = len(v), a.fps
         t = a.start + np.arange(T) / fps
@@ -503,6 +509,9 @@ class App:
         out["flip_t"] = [float(t[windows[k][0]]) for k, d in enumerate(dbg) if d.get("axis_flip")]
         out["switch_t"] = [float(t[windows[d["window"]][0]]) for d in dbg
                            if d["switched"] and d["prev"] is not None]
+        out["audio_energy"] = energy
+        out["audio_dbg"] = dbg[0].get("audio_dbg") if dbg else None
+        out["axis_ref_mode"] = a.axis_ref
         return out
 
     # --------------------------------------------------------------- video
@@ -708,8 +717,6 @@ class App:
                 dpg.add_file_extension(ext)
         dpg.add_file_dialog(directory_selector=True, show=False, callback=self.on_iw3_outdir,
                             tag="dlg_iw3_outdir", width=720, height=420, modal=True)
-        dpg.add_file_dialog(directory_selector=True, show=False, callback=self.on_online_iw3_outdir,
-                            tag="dlg_online_iw3_outdir", width=720, height=420, modal=True)
 
         shown = {t: bool(self.cfg.get("windows", {}).get(t, d)) for t, _, d in WINDOWS}
         self.build_menu(shown)
@@ -810,8 +817,7 @@ class App:
     # Every editable (non-readonly) add_input_text tag in the app. Keep in sync when adding a new
     # one, otherwise typing in it will trigger keyboard shortcuts (space = play/pause, arrows =
     # frame/keyframe step, etc.) instead of entering the character.
-    TEXT_FIELDS = ("preset_name", "out_path", "p_online_url", "p_online_iw3_outdir",
-                  "p_iw3_video", "p_iw3_outdir")
+    TEXT_FIELDS = ("preset_name", "out_path", "p_online_url", "p_iw3_video", "p_iw3_outdir")
 
     def typing(self):
         """Is a text field active? If so, keys are not shortcuts."""
@@ -948,7 +954,7 @@ class App:
             dpg.configure_item(item, color=sp[kind])
         for tag in self.series_rgb:
             self.bind_series(tag)
-        for i in range(2):
+        for i in range(3):
             if dpg.does_item_exist(f"ph{i}"):
                 dpg.configure_item(f"ph{i}", color=list(sp["fg"]) + [200])
         for n in THEMES:
@@ -1169,7 +1175,7 @@ class App:
         self.render_group_rows("Auto Chapters")
 
     def build_timeline(self):
-        names = ["Integral", "Script"]
+        names = ["Integral", "Script", "Audio"]
         with dpg.group(horizontal=True):
             dpg.add_slider_float(label="follow width (s)", tag="follow_w", default_value=20.0, min_value=3.0,
                                  max_value=120.0, format="%.0f", width=140,
@@ -1179,17 +1185,17 @@ class App:
             dpg.add_radio_button(["Primary", "Secondary"], tag="ax_view", horizontal=True,
                                  default_value="Primary", callback=self.on_ax_view)
             dpg.add_text("", tag="ax_view_label", color=(180, 180, 180))
-        with dpg.subplots(2, 1, tag="subs", width=-1, height=-1, link_all_x=True, no_title=True,
-                          row_ratios=[1.0, 1.4]):
+        with dpg.subplots(3, 1, tag="subs", width=-1, height=-1, link_all_x=True, no_title=True,
+                          row_ratios=[1.0, 1.4, 0.8]):
             for i, name in enumerate(names):
                 with dpg.plot(tag=f"pl{i}", no_title=True, no_box_select=True):
                     dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                     # time ticks only on the last row; others gain height (x axis is shared)
-                    dpg.add_plot_axis(dpg.mvXAxis, tag=f"tx{i}", no_label=True, no_tick_labels=(i < 1))
+                    dpg.add_plot_axis(dpg.mvXAxis, tag=f"tx{i}", no_label=True, no_tick_labels=(i < len(names) - 1))
                     # range_fit: vertical scale adjusts only to points in the visible time range.
                     # Without this, the integral (which has drift) squashes the signal of interest.
-                    with dpg.plot_axis(dpg.mvYAxis, tag=f"ty{i}", label=name, auto_fit=(i == 0),
-                                       range_fit=(i == 0)):
+                    with dpg.plot_axis(dpg.mvYAxis, tag=f"ty{i}", label=name, auto_fit=(i != 1),
+                                       range_fit=(i != 1)):
                         pass
                     if i == 0:
                         dpg.add_plot_axis(dpg.mvYAxis2, tag="ty0b", label="raw", auto_fit=True, range_fit=True,
@@ -1206,6 +1212,13 @@ class App:
         self.series_rgb["s_raw"] = ((90, 150, 255), 1.0)
         dpg.add_scatter_series([0.0], [0.0], label="keyframes", tag="s_kf", parent="ty1")
         dpg.set_axis_limits("ty1", -3.0, 103.0)
+        # --axis-ref audio debug: the loudness envelope and which half-strokes it judged louder/quieter
+        # (scatter series get the default per-series colour cycling — line_theme only styles mvLineSeries)
+        dpg.add_line_series([0.0, 1.0], [0.0, 0.0], label="energy", tag="s_audio", parent="ty2")
+        self.series_rgb["s_audio"] = ((150, 150, 150), 1.0)
+        dpg.add_scatter_series([0.0], [0.0], label="louder half", tag="s_audio_hi", parent="ty2")
+        dpg.add_scatter_series([0.0], [0.0], label="quieter half", tag="s_audio_lo", parent="ty2")
+        self.txt("muted", "", tag="audio_axinfo", wrap=0)
 
     def on_resize(self):
         pass
@@ -1246,7 +1259,53 @@ class App:
             suffix = fl.AXIS_SUFFIX.get(axis_id, "")
             label = f"({axis_id} – {suffix})" if suffix else f"({axis_id} – stroke)"
             dpg.set_value("ax_view_label", label)
+        self._update_audio_timeline(r, tl)
         self.dirty_view = True
+
+    def _update_audio_timeline(self, r, tl):
+        """--axis-ref audio debug row: loudness envelope plus which half-strokes it judged
+        louder/quieter, and a one-line summary of whether the result was trusted."""
+        energy = r.get("audio_energy")
+        d0 = r.get("audio_dbg")
+        if energy is None:
+            dpg.set_value("s_audio", [[0.0], [0.0]])
+            dpg.set_value("s_audio_hi", [[], []])
+            dpg.set_value("s_audio_lo", [[], []])
+            if d0 is not None:
+                # axis-ref IS "audio" for this chapter but there's no energy array -- audio_axis
+                # already filled in why (e.g. "no audio track")
+                info = f"audio: {d0['reason']}"
+            else:
+                # axis-ref isn't "audio" for this chapter -- most often because a chapter's own
+                # direction override (e.g. from auto chapter detection, which pins every chapter
+                # to a fixed angle) takes priority over the global "100 points to" setting. Say so,
+                # since an unexplained blank row here reads as broken rather than "not active".
+                mode = r.get("axis_ref_mode", "chapter")
+                info = f'audio: not active for this chapter (100 points to "{mode}")'
+            dpg.set_value("audio_axinfo", info)
+            return
+        n = min(len(tl), len(energy))
+        dpg.set_value("s_audio", [tl[:n], energy[:n].tolist()])
+        d = r.get("audio_dbg") or {}
+        segs = d.get("segments", [])
+        hi_t, hi_e, lo_t, lo_e = [], [], [], []
+        louder_sign = d.get("chosen_sign") if d.get("ok") else None
+        for s0, s1, sign, e in segs:
+            if s1 > n:
+                continue
+            mid_t = tl[(s0 + s1) // 2]
+            if louder_sign is not None and sign == louder_sign:
+                hi_t.append(mid_t); hi_e.append(e)
+            else:
+                lo_t.append(mid_t); lo_e.append(e)
+        dpg.set_value("s_audio_hi", [hi_t, hi_e])
+        dpg.set_value("s_audio_lo", [lo_t, lo_e])
+        if d.get("ok"):
+            info = (f"audio: ratio {d['ratio']:.2f} ({d['n_pos']} vs {d['n_neg']} segments) -> "
+                    f"{'flipped' if d['chosen_sign'] < 0 else 'kept'} chapter direction")
+        else:
+            info = f"audio: not confident ({d.get('reason', 'unknown')}), kept chapter direction"
+        dpg.set_value("audio_axinfo", info)
 
     # --------------------------------------------- overview timeline
     def build_overview(self):
@@ -1448,7 +1507,7 @@ class App:
         self.playing = False
         self.set_time(t)
         wd = dpg.get_value("follow_w")
-        for i in range(2):
+        for i in range(3):
             dpg.set_axis_limits(f"tx{i}", self.t - wd * 0.5, self.t + wd * 0.5)
 
     def handle_overview(self):
@@ -2534,7 +2593,7 @@ class App:
             fs_arr = np.interp(t_arr, kx, ky)
             dpg.set_value("s_fs", [t_arr.tolist(), fs_arr.tolist()])
             span = max(t1 - t0, 1.0)
-            for i in range(2):
+            for i in range(3):
                 dpg.set_axis_limits(f"tx{i}", t0, t0 + min(span, 25.0))
 
     def activate(self, i, jump=True):
@@ -2709,12 +2768,8 @@ class App:
         dpg.add_checkbox(label="convert to 3D after processing", tag="p_online_convert",
                          default_value=False, callback=lambda s, v: self._update_online_convert_visibility())
         with dpg.group(tag="g_online_iw3", show=False):
-            with dpg.group(horizontal=True):
-                dpg.add_input_text(tag="p_online_iw3_outdir", width=180, hint="3D output folder")
-                dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_online_iw3_outdir"))
-            dpg.add_combo(list(iw3.FORMATS), default_value="Full SBS", tag="p_online_iw3_format",
-                         label="format", width=150)
-            dpg.add_checkbox(label="use GPU", tag="p_online_iw3_gpu", default_value=True)
+            self.txt("muted", "uses the output folder, format and GPU setting from the "
+                              "3D Conversion tab.", wrap=320)
         dpg.add_slider_int(label="parallel downloads", tag="p_online_parallel", min_value=1, max_value=4,
                            default_value=2, width=150)
         with dpg.group(horizontal=True):
@@ -2724,7 +2779,7 @@ class App:
                            callback=lambda: self.cancel_online_queue())
         self.txt("muted", "", tag="online_status", wrap=320)
         with dpg.child_window(tag="online_queue_list_win", width=-1, height=220, border=True):
-            dpg.add_text("", tag="online_queue_list", wrap=300)
+            pass
 
     def _update_online_convert_visibility(self):
         dpg.configure_item("g_online_iw3", show=bool(dpg.get_value("p_online_convert")))
@@ -2746,12 +2801,12 @@ class App:
         do_convert = bool(dpg.get_value("p_online_convert"))
         iw3_out = iw3_fmt = iw3_gpu = None
         if do_convert:
-            iw3_out = (dpg.get_value("p_online_iw3_outdir") or "").strip()
+            iw3_out = (dpg.get_value("p_iw3_outdir") or "").strip()
             if not iw3_out:
-                self.status = "pick a 3D output folder first"
+                self.status = "pick a 3D output folder in the 3D Conversion tab first"
                 return
-            iw3_fmt = dpg.get_value("p_online_iw3_format") or "Full SBS"
-            iw3_gpu = bool(dpg.get_value("p_online_iw3_gpu"))
+            iw3_fmt = dpg.get_value("p_iw3_format") or "Full SBS"
+            iw3_gpu = bool(dpg.get_value("p_iw3_gpu"))
         self.online_cancelled = False
         self.status = "listing URL..."
         threading.Thread(target=self.add_to_queue_run,
@@ -2767,7 +2822,7 @@ class App:
             item = {"url": u, "dest_dir": dest_dir, "do_process": do_process, "do_convert": do_convert,
                     "iw3_out": iw3_out, "iw3_fmt": iw3_fmt, "iw3_gpu": iw3_gpu,
                     "stage": "queued", "detail": "", "error": None, "video": None, "proc": None,
-                    "iw3_container": None}
+                    "iw3_ref": None}
             self.online_items.append(item)
             self.online_pending1.append(item)
         self.status = f"added {len(urls)} video(s) to the queue"
@@ -2794,9 +2849,6 @@ class App:
             for _ in range(need):
                 self.online_stage1_running += 1
                 threading.Thread(target=self._online_stage1_worker, daemon=True).start()
-        if self.online_pending2 and not self.online_convert_running:
-            self.online_convert_running = True
-            threading.Thread(target=self._online_stage2_worker, daemon=True).start()
 
     def _online_stage1_worker(self):
         try:
@@ -2827,7 +2879,7 @@ class App:
             item["error"] = None if self.online_cancelled else str(e)
             return
         item["video"], item["proc"] = video, None
-        self.online_refresh_dirs.add(item["dest_dir"])
+        self.refresh_dirs.add(item["dest_dir"])
         if self.online_cancelled:
             item["stage"] = "cancelled"
             return
@@ -2842,6 +2894,7 @@ class App:
             def prog(n, total):
                 if self.online_cancelled:
                     raise fl.Cancelled()
+                item["frac"] = n / total if total else 0.0
                 self._online_log(item, f"processing {n}/{total}")
             try:
                 fl.process(b, progress=prog)
@@ -2853,58 +2906,29 @@ class App:
                 item["error"] = str(e)
                 return
         if item["do_convert"]:
-            if not os.path.exists(os.path.splitext(video)[0] + ".funscript"):
+            entries, skipped = self.add_videos_to_iw3_queue([video], item["iw3_out"], item["iw3_fmt"],
+                                                             item["iw3_gpu"], online_ref=item)
+            if skipped:
                 item["stage"] = "failed"
                 item["error"] = "no .funscript yet -- enable 'process' or script it first"
                 return
+            item["iw3_ref"] = entries[0]
             item["stage"] = "queued_for_convert"
-            self.online_pending2.append(item)
         else:
             item["stage"] = "done"
-
-    def _online_stage2_worker(self):
-        try:
-            while True:
-                try:
-                    item = self.online_pending2.pop(0)
-                except IndexError:
-                    return
-                if self.online_cancelled:
-                    item["stage"] = "cancelled"
-                    continue
-                item["stage"] = "converting"
-                name = f"funautoscripter_iw3_{int(time.time() * 1000)}"
-                item["iw3_container"] = name
-                try:
-                    out_path = iw3.convert_to_3d(item["video"], item["iw3_out"], fmt=item["iw3_fmt"],
-                                                 use_gpu=item["iw3_gpu"], container_name=name,
-                                                 progress=lambda l: self._online_log(item, l))
-                    script = os.path.splitext(item["video"])[0] + ".funscript"
-                    shutil.copy2(script, os.path.splitext(out_path)[0] + ".funscript")
-                    item["stage"] = "done"
-                    self.online_refresh_dirs.add(item["iw3_out"])
-                except Exception as e:
-                    item["stage"] = "cancelled" if self.online_cancelled else "failed"
-                    item["error"] = None if self.online_cancelled else str(e)
-                item["iw3_container"] = None
-        finally:
-            self.online_convert_running = False
 
     def cancel_online_queue(self):
         self.online_cancelled = True
         self.online_pending1.clear()
-        self.online_pending2.clear()
         for item in self.online_items:
             if item["stage"] == "downloading" and item.get("proc"):
                 try:
                     item["proc"].terminate()
                 except Exception:
                     pass
-            elif item["stage"] == "converting" and item.get("iw3_container"):
-                iw3.cancel_conversion(item["iw3_container"])
         self.status = "cancelling queue..."
 
-    def _online_refresh_folder(self, dest_dir):
+    def _refresh_folder_dir(self, dest_dir):
         """Picks up newly-written files without disturbing whatever the user is currently doing:
         if dest_dir isn't the folder they have open, switches into it (first item of a session);
         if it already is, just rescans the file list in place (no forced video reload)."""
@@ -2915,18 +2939,49 @@ class App:
         else:
             self.open_path(dest_dir)
 
-    def _online_queue_text(self):
-        active = ("downloading", "processing", "converting")
-        lines = []
-        for i, item in enumerate(self.online_items):
-            name = os.path.basename(item.get("video") or item["url"])
-            line = f"{i + 1}. {name} - {item['stage']}"
-            if item.get("error"):
-                line += f": {item['error']}"
-            elif item["stage"] in active and item.get("detail"):
-                line += f": {item['detail']}"
-            lines.append(line)
-        return "\n".join(lines)
+    def _queue_row_style(self, item):
+        stage = item["stage"]
+        if stage == "done":
+            return (80, 200, 80, 255), 1.0
+        if stage in ("failed", "cancelled"):
+            return (220, 80, 80, 255), 1.0
+        if stage in ("queued", "queued_for_convert"):
+            return self.pal["muted"], 0.0
+        return (80, 160, 220, 255), item.get("frac", 0.5)   # active, no literal % for most stages
+
+    def _build_queue_row(self, parent, prefix, i):
+        with dpg.group(parent=parent, tag=f"{prefix}_row_{i}"):
+            dpg.add_text("", tag=f"{prefix}_name_{i}", wrap=300)
+            dpg.add_progress_bar(tag=f"{prefix}_bar_{i}", width=-1, default_value=0.0, overlay="")
+
+    def _render_item_queue(self, items, prefix, win_tag, count_attr):
+        """Renders `items` (self.online_items or self.iw3_items) as one row per item, each with
+        its own coloured status line and progress bar, inside `win_tag`. Replaces the old single
+        wrapped-text blob, which became an unreadable run-on paragraph once a queue grew past a
+        couple of entries."""
+        if not dpg.does_item_exist(win_tag):
+            return
+        built = getattr(self, count_attr)
+        for i in range(built, len(items)):
+            self._build_queue_row(win_tag, prefix, i)
+        if len(items) != built:
+            setattr(self, count_attr, len(items))
+            self._scroll_log_to_bottom(win_tag)
+        for i, item in enumerate(items):
+            name = os.path.basename(item.get("video") or item.get("url") or "?")
+            color, frac = self._queue_row_style(item)
+            detail = item.get("error") or item.get("detail")
+            label = f"{i + 1}. {name} - {item['stage']}"
+            if detail and item["stage"] != "done":
+                label += f": {detail}"
+            name_tag = f"{prefix}_name_{i}"
+            if dpg.does_item_exist(name_tag):
+                dpg.set_value(name_tag, label)
+                dpg.configure_item(name_tag, color=color)
+            bar_tag = f"{prefix}_bar_{i}"
+            if dpg.does_item_exist(bar_tag):
+                dpg.set_value(bar_tag, frac)
+                dpg.configure_item(bar_tag, overlay=item["stage"])
 
     @staticmethod
     def _scroll_log_to_bottom(win_tag):
@@ -2941,15 +2996,17 @@ class App:
     # --------------------------------------------------------------- iw3
     def build_iw3_panel(self):
         self.txt("head", "3D Conversion (iw3)")
-        self.txt("muted", "Converts an already-scripted 2D video to 3D, and copies its .funscript "
-                          "alongside the result with a matching name.", wrap=320)
+        self.txt("muted", "Converts already-scripted 2D video(s) to 3D and copies the paired "
+                          ".funscript alongside each result. One shared queue: add videos here, "
+                          "from the Folder tab ('Queue selected for 3D'), or via the Online tab's "
+                          "'convert to 3D after processing' option.", wrap=320)
         if not iw3.docker_available():
             self.txt("warn", "docker not found on PATH.", wrap=320)
         elif not iw3.nunif_image_available():
             self.txt("warn", "docker image 'nunif' not found — build it first "
                              "(see /home/raulc/Programs/iw3/).", wrap=320)
         with dpg.group(horizontal=True):
-            dpg.add_input_text(tag="p_iw3_video", width=200, hint="video to convert")
+            dpg.add_input_text(tag="p_iw3_video", width=200, hint="video to add")
             dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_iw3_video"))
         with dpg.group(horizontal=True):
             dpg.add_input_text(tag="p_iw3_outdir", width=200, hint="output folder")
@@ -2957,13 +3014,13 @@ class App:
         dpg.add_combo(list(iw3.FORMATS), default_value="Full SBS", tag="p_iw3_format", label="format", width=150)
         dpg.add_checkbox(label="use GPU", tag="p_iw3_gpu", default_value=True)
         with dpg.group(horizontal=True):
-            dpg.add_button(label="Convert to 3D", tag="btn_iw3_convert", width=230,
-                           callback=lambda: self.start_iw3_convert())
-            dpg.add_button(label="Cancel", tag="btn_iw3_cancel", width=-1, show=False,
-                           callback=lambda: self.cancel_iw3())
+            dpg.add_button(label="Add to Queue", tag="btn_iw3_convert", width=230,
+                           callback=lambda: self.start_iw3_queue_add())
+            dpg.add_button(label="Cancel Queue", tag="btn_iw3_cancel", width=-1, show=False,
+                           callback=lambda: self.cancel_iw3_queue())
         self.txt("muted", "", tag="iw3_status", wrap=320)
-        with dpg.child_window(tag="iw3_log_win", width=-1, height=150, border=True):
-            dpg.add_text("", tag="iw3_log", wrap=300)
+        with dpg.child_window(tag="iw3_queue_win", width=-1, height=220, border=True):
+            pass
 
     def on_iw3_video(self, sender, app_data):
         path = os.path.normpath(app_data.get("file_path_name") or "")
@@ -2979,18 +3036,7 @@ class App:
         if os.path.isdir(path):
             dpg.set_value("p_iw3_outdir", path)
 
-    def on_online_iw3_outdir(self, sender, app_data):
-        path = os.path.normpath(app_data.get("file_path_name") or "")
-        if not os.path.isdir(path):
-            cur = app_data.get("current_path") or ""   # DPG directory-picker quirk, see on_file
-            if cur and os.path.isdir(cur):
-                path = os.path.normpath(cur)
-        if os.path.isdir(path):
-            dpg.set_value("p_online_iw3_outdir", path)
-
-    def start_iw3_convert(self):
-        if self.iw3_busy:
-            return
+    def start_iw3_queue_add(self):
         video = (dpg.get_value("p_iw3_video") or "").strip()
         out_dir = (dpg.get_value("p_iw3_outdir") or "").strip()
         if not video or not os.path.exists(video):
@@ -2999,50 +3045,93 @@ class App:
         if not out_dir:
             self.status = "pick an output folder first"
             return
-        script = os.path.splitext(video)[0] + ".funscript"
-        if not os.path.exists(script):
-            self.status = f"no .funscript next to {os.path.basename(video)} yet — script it first"
-            return
         if not iw3.nunif_image_available():
             self.status = "docker image 'nunif' not found"
             return
         fmt = dpg.get_value("p_iw3_format") or "Full SBS"
         use_gpu = bool(dpg.get_value("p_iw3_gpu"))
-        self.iw3_busy = True
         self.iw3_cancelled = False
-        self.iw3_lines = []
-        self.iw3_container = f"funautoscripter_iw3_{int(time.time() * 1000)}"
-        dpg.set_value("iw3_status", "starting conversion...")
-        dpg.set_value("iw3_log", "")
-        threading.Thread(target=self.iw3_convert_run, args=(video, out_dir, fmt, use_gpu), daemon=True).start()
+        entries, skipped = self.add_videos_to_iw3_queue([video], out_dir, fmt, use_gpu)
+        if skipped:
+            self.status = f"no .funscript next to {os.path.basename(video)} yet — script it first"
+        else:
+            self.status = "added to 3D conversion queue"
 
-    def cancel_iw3(self):
-        if not self.iw3_busy:
-            return
-        self.iw3_cancelled = True
-        self.status = "cancelling 3D conversion..."
-        iw3.cancel_conversion(self.iw3_container)
+    def add_videos_to_iw3_queue(self, videos, out_dir, fmt, gpu, online_ref=None):
+        """Queues `videos` for 3D conversion on the single shared iw3 queue/worker. Skips (and
+        counts) any video that doesn't have a .funscript next to it yet -- conversion pairs the
+        two, so scripting always has to come first. `online_ref`, when given, is the matching
+        self.online_items entry: the worker mirrors stage/detail/error onto it as conversion
+        progresses, so the Online queue row reflects live status without its own logic."""
+        entries, skipped = [], 0
+        for video in videos:
+            if not os.path.exists(os.path.splitext(video)[0] + ".funscript"):
+                skipped += 1
+                continue
+            entry = {"video": video, "out_dir": out_dir, "fmt": fmt, "gpu": gpu,
+                     "stage": "queued", "detail": "", "error": None, "container": None,
+                     "online_ref": online_ref}
+            self.iw3_items.append(entry)
+            self.iw3_pending.append(entry)
+            entries.append(entry)
+        return entries, skipped
 
-    def iw3_convert_run(self, video, out_dir, fmt, use_gpu):
-        def progress(line):
-            self.iw3_lines.append(line)
-            del self.iw3_lines[:-40]
-            self.status = line[-200:]
+    @staticmethod
+    def _sync_online_from_iw3(entry):
+        ref = entry.get("online_ref")
+        if ref is not None:
+            ref["stage"], ref["detail"], ref["error"] = entry["stage"], entry["detail"], entry["error"]
+
+    def _maybe_spawn_iw3_worker(self):
+        if self.iw3_pending and not self.iw3_queue_running:
+            self.iw3_queue_running = True
+            threading.Thread(target=self._iw3_queue_worker, daemon=True).start()
+
+    def _iw3_queue_worker(self):
         try:
-            out_path = iw3.convert_to_3d(video, out_dir, fmt=fmt, use_gpu=use_gpu, progress=progress,
-                                         container_name=self.iw3_container)
-            script = os.path.splitext(video)[0] + ".funscript"
-            paired = os.path.splitext(out_path)[0] + ".funscript"
-            shutil.copy2(script, paired)
-            for axis2 in glob.glob(os.path.splitext(video)[0] + ".*.funscript"):
-                suffix = axis2[len(os.path.splitext(video)[0]):]     # e.g. ".R0.funscript"
-                shutil.copy2(axis2, os.path.splitext(out_path)[0] + suffix)
-            self.iw3_done = (out_dir, out_path, None)
-        except Exception as e:
-            self.iw3_done = (out_dir, None, "cancelled" if self.iw3_cancelled else str(e))
+            while True:
+                try:
+                    entry = self.iw3_pending.pop(0)
+                except IndexError:
+                    return
+                if self.iw3_cancelled:
+                    entry["stage"] = "cancelled"
+                    self._sync_online_from_iw3(entry)
+                    continue
+                entry["stage"] = "converting"
+                self._sync_online_from_iw3(entry)
+                name = f"funautoscripter_iw3_{int(time.time() * 1000)}"
+                entry["container"] = name
+
+                def progress(line, entry=entry):
+                    entry["detail"] = line[-200:]
+                    self.status = line[-200:]
+                    self._sync_online_from_iw3(entry)
+                try:
+                    out_path = iw3.convert_to_3d(entry["video"], entry["out_dir"], fmt=entry["fmt"],
+                                                 use_gpu=entry["gpu"], container_name=name, progress=progress)
+                    script = os.path.splitext(entry["video"])[0] + ".funscript"
+                    shutil.copy2(script, os.path.splitext(out_path)[0] + ".funscript")
+                    for axis2 in glob.glob(os.path.splitext(entry["video"])[0] + ".*.funscript"):
+                        suffix = axis2[len(os.path.splitext(entry["video"])[0]):]   # e.g. ".R0.funscript"
+                        shutil.copy2(axis2, os.path.splitext(out_path)[0] + suffix)
+                    entry["stage"] = "done"
+                    self.refresh_dirs.add(entry["out_dir"])
+                except Exception as e:
+                    entry["stage"] = "cancelled" if self.iw3_cancelled else "failed"
+                    entry["error"] = None if self.iw3_cancelled else str(e)
+                entry["container"] = None
+                self._sync_online_from_iw3(entry)
         finally:
-            self.iw3_busy = False
-            self.iw3_container = None
+            self.iw3_queue_running = False
+
+    def cancel_iw3_queue(self):
+        self.iw3_cancelled = True
+        self.iw3_pending.clear()
+        for entry in self.iw3_items:
+            if entry["stage"] == "converting" and entry.get("container"):
+                iw3.cancel_conversion(entry["container"])
+        self.status = "cancelling 3D conversion queue..."
 
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
@@ -3070,6 +3159,13 @@ class App:
                              "Requires a flow cache. Manually edited chapter files are preserved\n"
                              "unless 'redo existing scripts' is checked.", wrap=360)
             dpg.add_text("", tag="bulk_text", wrap=0)
+            dpg.add_separator()
+            dpg.add_button(label="Queue selected for 3D", tag="btn_bulk_iw3", width=-1,
+                           callback=lambda: self.queue_selected_for_3d())
+            with dpg.tooltip("btn_bulk_iw3"):
+                dpg.add_text("Adds the marked videos that already have a .funscript to the shared\n"
+                             "3D Conversion queue, using the output folder/format/GPU setting from\n"
+                             "the 3D Conversion tab.", wrap=360)
             dpg.add_separator()
             self.txt("head", "Status")
             dpg.add_text("", tag="st_mode", color=self.pal["muted"])
@@ -3235,6 +3331,25 @@ class App:
         for i, v in enumerate(self.rows):
             dpg.set_value(f"vc_{i}", not os.path.exists(os.path.splitext(v)[0] + ".funscript"))
         self.update_bulk_text()
+
+    def queue_selected_for_3d(self):
+        videos = self.marked_videos()
+        if not videos:
+            self.status = "select videos first"
+            return
+        out_dir = (dpg.get_value("p_iw3_outdir") or "").strip()
+        if not out_dir:
+            self.status = "pick an output folder in the 3D Conversion tab first"
+            return
+        if not iw3.nunif_image_available():
+            self.status = "docker image 'nunif' not found"
+            return
+        fmt = dpg.get_value("p_iw3_format") or "Full SBS"
+        gpu = bool(dpg.get_value("p_iw3_gpu"))
+        self.iw3_cancelled = False
+        entries, skipped = self.add_videos_to_iw3_queue(videos, out_dir, fmt, gpu)
+        self.status = (f"queued {len(entries)} for 3D conversion" +
+                       (f", skipped {skipped} (no .funscript)" if skipped else ""))
 
     def update_bulk_text(self):
         if self.bulk:
@@ -3502,7 +3617,7 @@ class App:
             self.fresh = False
             self.t = float(t[0])
             span = float(t[-1] - t[0])
-            for i in range(2):
+            for i in range(3):
                 dpg.set_axis_limits(f"tx{i}", float(t[0]), float(t[0] + min(span, 25.0)))
             if self.tempo_ini is not None:
                 self.t = float(t[0] + self.tempo_ini)
@@ -3666,9 +3781,12 @@ class App:
             deg = int(round(np.degrees(np.arctan2(ref[1], ref[0])))) % 360
             c = self.chapters[self.active]
             lbl = self._angle_label(deg)
-            txt = f"{lbl} ({deg}°)  ({'chapter' if c.get('axis_ref') else 'computed'})"
+            mode = "audio" if d.get("audio_dbg") is not None else ("chapter" if c.get("axis_ref") else "computed")
+            txt = f"{lbl} ({deg}°)  ({mode})"
             fl.put(img, txt, (cx + R + 12, cy + 4), 0.4, CY)
-            info = f"in effect: 100 → {lbl} ({deg}°)  ({'set in this chapter' if c.get('axis_ref') else 'computed from motion'})"
+            source = ("resolved from audio" if mode == "audio" else
+                      "set in this chapter" if c.get("axis_ref") else "computed from motion")
+            info = f"in effect: 100 → {lbl} ({deg}°)  ({source})"
             if info != self.axinfo:
                 self.axinfo = info
                 dpg.set_value("chap_axinfo", info)
@@ -3859,47 +3977,28 @@ class App:
                 if self.src is not None and self.a.video == path:
                     self.load_video(path)
         self._maybe_spawn_online_workers()
-        online_active = bool(self.online_pending1 or self.online_pending2
-                             or self.online_stage1_running or self.online_convert_running)
-        if dpg.does_item_exist("online_queue_list") and self.online_items:
-            dpg.set_value("online_queue_list", self._online_queue_text())
-            # Only auto-scroll when the list grows (a new item was queued) -- each item keeps its
-            # own status in place as it updates, so unlike a scrolling log this doesn't need (and
-            # shouldn't force) a jump to the bottom on every progress update while the user might
-            # be reading an earlier item's status.
-            if len(self.online_items) != self._online_item_count:
-                self._online_item_count = len(self.online_items)
-                self._scroll_log_to_bottom("online_queue_list_win")
+        online_active = bool(self.online_pending1 or self.online_stage1_running)
+        if self.online_items:
+            self._render_item_queue(self.online_items, "oq", "online_queue_list_win", "_online_row_count")
         if dpg.does_item_exist("online_status"):
             dpg.set_value("online_status", "queue running..." if online_active else
                           ("idle" if self.online_items else ""))
         if dpg.does_item_exist("btn_online_cancel"):
             dpg.configure_item("btn_online_cancel", show=online_active)
-        if self.online_refresh_dirs:
-            for d in list(self.online_refresh_dirs):
-                self._online_refresh_folder(d)
-            self.online_refresh_dirs.clear()
-        if self.iw3_busy and dpg.does_item_exist("iw3_log"):
-            dpg.set_value("iw3_log", "\n".join(self.iw3_lines))
-            self._scroll_log_to_bottom("iw3_log_win")
-        if self.iw3_done is not None:
-            out_dir, out_path, err = self.iw3_done
-            self.iw3_done = None
-            if err == "cancelled":
-                self.status = "3D conversion cancelled"
-                if dpg.does_item_exist("iw3_status"):
-                    dpg.set_value("iw3_status", "cancelled")
-            elif err:
-                self.status = f"3D conversion failed: {err}"
-                if dpg.does_item_exist("iw3_status"):
-                    dpg.set_value("iw3_status", f"failed: {err}")
-            else:
-                self.status = f"converted: {os.path.basename(out_path)}"
-                if dpg.does_item_exist("iw3_status"):
-                    dpg.set_value("iw3_status", f"converted: {os.path.basename(out_path)} (paired with its .funscript)")
-        dpg.configure_item("btn_cancel", show=self.flowing or self.bulk)
+        self._maybe_spawn_iw3_worker()
+        iw3_active = bool(self.iw3_pending or self.iw3_queue_running)
+        if self.iw3_items:
+            self._render_item_queue(self.iw3_items, "iq", "iw3_queue_win", "_iw3_row_count")
+        if dpg.does_item_exist("iw3_status"):
+            dpg.set_value("iw3_status", "queue running..." if iw3_active else
+                          ("idle" if self.iw3_items else ""))
         if dpg.does_item_exist("btn_iw3_cancel"):
-            dpg.configure_item("btn_iw3_cancel", show=self.iw3_busy)
+            dpg.configure_item("btn_iw3_cancel", show=iw3_active)
+        if self.refresh_dirs:
+            for d in list(self.refresh_dirs):
+                self._refresh_folder_dir(d)
+            self.refresh_dirs.clear()
+        dpg.configure_item("btn_cancel", show=self.flowing or self.bulk)
         self.handle_mouse()
         self._update_vplot_letterbox()
         self._handle_vplot_pan_zoom()
@@ -3948,11 +4047,11 @@ class App:
             elif self.src is not None:
                 dpg.set_value("t_label", f"{self.t:.2f} s")
             if time.time() > self.drag_until:
-                for i in range(2):
+                for i in range(3):
                     dpg.set_value(f"ph{i}", self.t)
             if self.playing:
                 lo = self.t - dpg.get_value("follow_w") * 0.5
-                for i in range(2):
+                for i in range(3):
                     dpg.set_axis_limits(f"tx{i}", lo, lo + dpg.get_value("follow_w"))
 
     def step(self):

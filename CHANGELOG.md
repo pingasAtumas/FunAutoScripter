@@ -4,6 +4,10 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+## v2.3.2 - 2026-12-05
+
+- Fixed: any subprocess call to a system binary we don't bundle (yt-dlp, docker, clinfo, nvidia-smi) could crash with an OpenSSL symbol-version error on import (e.g. yt-dlp's `from yt_dlp import main` failing with a `libcrypto.so.3`/OpenSSL mismatch). Root cause: the released GitHub PyInstaller `--onefile` binaries set `LD_LIBRARY_PATH` to their extraction temp dir at startup so their own bundled shared libraries resolve (including a bundled libcrypto/libssl pulled in by Python's `ssl` module, built against whatever OpenSSL the CI image had) -- that variable is inherited by every child process, and a system binary's dynamic linker searches it *before* its own RPATH/RUNPATH, so it can load our bundled libcrypto instead of its own and crash. The dev nix-shell has the same hazard for an unrelated reason (`LD_LIBRARY_PATH` exported for DearPyGui's OpenGL/X11 needs, see `shell.nix`). Added `external_env()` (`src/flow.py`) and now pass it to every subprocess spawning ffmpeg/ffprobe/clinfo/nvidia-smi (`src/flow.py`, `src/debug.py`) and yt-dlp/docker (`src/gui/online.py`, `src/gui/iw3.py`) -- none of these external tools need `LD_LIBRARY_PATH`, so it's simply not passed down to them.
+
 ## v2.3.1 - 2026-12-05
 
 - Removed GUI audio playback (added in v2.3.0, below): even after grounding sync in ffplay's own reported position and fixing a restart-thrashing bug, real-world drift turned out larger than the correction threshold could absorb, so playback looped roughly a second of audio over and over. Pulling the feature out rather than leave it shipping broken; revisit later with a sturdier design (the headless harness used to develop it couldn't reproduce the real-world drift magnitude, so this needs testing against real playback to get right).

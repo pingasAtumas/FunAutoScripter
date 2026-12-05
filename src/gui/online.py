@@ -9,6 +9,25 @@ def yt_dlp_available():
     return shutil.which("yt-dlp") is not None
 
 
+def _subprocess_env():
+    """Environment for the yt-dlp subprocess, with LD_LIBRARY_PATH removed -- see external_env()
+    in src/flow.py (duplicated here rather than imported: this module is kept self-contained,
+    with no dependency on the engine, like the rest of src/gui/online.py's design). The two
+    environments where this actually bites: a PyInstaller --onefile build (the GitHub release
+    binaries) sets LD_LIBRARY_PATH to its extraction temp dir so its own bundled shared libraries
+    resolve, including a bundled libcrypto/libssl pulled in by Python's ssl module and built
+    against whatever OpenSSL the CI build image had; and the dev nix-shell, which exports
+    LD_LIBRARY_PATH for DearPyGui's unrelated OpenGL/X11 needs (see shell.nix). Either way, yt-dlp
+    (never bundled, always the system binary) inherits the variable, and its dynamic linker
+    searches it before its own correct RPATH/RUNPATH -- so it can load the wrong libcrypto.so.3
+    and crash on import with an OpenSSL symbol-version error. yt-dlp needs none of those
+    libraries, so the child process is simply run without it.
+    """
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def list_entries(url):
     """Expands `url` into the list of individual video URLs it refers to.
 
@@ -21,7 +40,7 @@ def list_entries(url):
     if not yt_dlp_available():
         raise RuntimeError("yt-dlp not found on PATH (install it, or add pkgs.yt-dlp to shell.nix)")
     cmd = ["yt-dlp", "--flat-playlist", "--print", "%(webpage_url)s", url]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_subprocess_env())
     if out.returncode != 0:
         raise RuntimeError("yt-dlp failed to list URL:\n" + (out.stderr or out.stdout)[-2000:])
     entries = [line.strip() for line in out.stdout.splitlines() if line.strip()]
@@ -47,7 +66,8 @@ def download_video(url, dest_dir, progress=None, on_proc=None):
            "--trim-filenames", "150",  # some titles exceed the filesystem's filename length limit
            "-o", os.path.join(dest_dir, "%(title)s.%(ext)s"),
            "--print", "after_move:filepath", url]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             env=_subprocess_env())
     if on_proc:
         on_proc(proc)
     lines = []

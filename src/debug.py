@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from scipy.signal import butter, sosfreqz
 
-from .flow import log, decode_cmd, _ff_bin
+from .flow import log, decode_cmd, _ff_bin, external_env
 from .signal import velocity, to_position, normalise, enhance, post_enhance, keyframes
 
 
@@ -45,7 +45,7 @@ class VideoOut:
             [_ff_bin("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
              "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264",
              "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", path],
-            stdin=subprocess.PIPE)
+            stdin=subprocess.PIPE, env=external_env())
 
     def write(self, img):
         assert img.shape[:2] == (self.h, self.w), (img.shape, self.w, self.h)
@@ -384,7 +384,7 @@ def render_debug(a, outdir, v, raw, p, pos, pts, windows, rois, grid, dbg, mag):
     def out(name, left, right, bottom):
         vids[name].write(np.vstack([np.hstack([left, right]), bottom]))
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=external_env())
     fsz = W * H * 3
     t0 = time.time()
     n = 0

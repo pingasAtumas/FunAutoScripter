@@ -22,6 +22,25 @@ def _ff_bin(name):
     return name
 
 
+def external_env():
+    """Environment for spawning a system binary we don't bundle (clinfo, nvidia-smi, yt-dlp,
+    docker, ...), with LD_LIBRARY_PATH removed.
+
+    A PyInstaller --onefile build sets LD_LIBRARY_PATH to its extraction temp dir so its own
+    bundled shared libraries (numpy/scipy/opencv/matplotlib's .so files, including a bundled
+    libcrypto/libssl pulled in by Python's ssl module) resolve correctly -- but that variable is
+    inherited by every subprocess, including unrelated system binaries. A system binary's
+    dynamic linker searches LD_LIBRARY_PATH before its own RPATH/RUNPATH, so it can end up
+    loading our bundled libcrypto.so.3 (built against whatever OpenSSL the CI build image had)
+    instead of its own, crashing with an OpenSSL symbol-version error. The same risk exists
+    outside a frozen build too: a nix-shell can export LD_LIBRARY_PATH for unrelated reasons
+    (see shell.nix, for DearPyGui's OpenGL/X11 needs). None of these external tools need it
+    either way, so it is simply not passed down."""
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 _PROBE = {}
 
 
@@ -44,7 +63,7 @@ def _probe(path):
     out = subprocess.check_output([
         _ff_bin("ffprobe"), "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height:format=duration",
-        "-of", "json", path])
+        "-of", "json", path], env=external_env())
     j = json.loads(out)
     s = j["streams"][0]
     dur = float(j.get("format", {}).get("duration", 0) or 0)
@@ -211,7 +230,7 @@ def extract_flow(a, progress=None):
     if jobs > 1:
         return _extract_parallel(a, jobs, total, gx, gy, progress, use_cl)
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=external_env())
     t0 = time.time()
     try:
         return _extract_loop(a, proc, W, H, gx, gy, W * H, total, progress, t0, use_cl=use_cl)
@@ -262,7 +281,7 @@ def accel_report(a=None):
             P(f"  {d}: {', '.join(sorted(os.listdir(d))) or '(empty)'}")
     if shutil.which("clinfo"):
         try:
-            r = subprocess.run(["clinfo", "-l"], capture_output=True, text=True, timeout=20)
+            r = subprocess.run(["clinfo", "-l"], capture_output=True, text=True, timeout=20, env=external_env())
             P("clinfo -l:\n  " + (r.stdout.strip().replace("\n", "\n  ") or "(no platforms)"))
         except Exception as e:
             P(f"clinfo failed: {e}")
@@ -271,12 +290,13 @@ def accel_report(a=None):
     if shutil.which("nvidia-smi"):
         try:
             r = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
-                               capture_output=True, text=True, timeout=20)
+                               capture_output=True, text=True, timeout=20, env=external_env())
             P("nvidia-smi: " + (r.stdout.strip() or r.stderr.strip() or "(no output)"))
         except Exception as e:
             P(f"nvidia-smi failed: {e}")
     try:
-        r = subprocess.run([_ff_bin("ffmpeg"), "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([_ff_bin("ffmpeg"), "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=20,
+                           env=external_env())
         hw = [x.strip() for x in r.stdout.splitlines()[1:] if x.strip()]
         P("ffmpeg hardware decoding (--hwaccel): " + (", ".join(hw) or "none")
           + ("   (cuda = NVIDIA NVDEC)" if "cuda" in hw else ""))
@@ -382,7 +402,7 @@ def _extract_parallel(a, jobs, total, gx, gy, progress, use_cl=False):
     def work(i):
         b, nexp = parts[i]
         cmd, W, H, _ = decode_cmd(b)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=external_env())
         try:
             res[i] = _extract_loop(b, proc, W, H, gx, gy, W * H, nexp,
                                    lambda n, t: counts.__setitem__(i, n), time.time(), quiet=True, stop=stop,

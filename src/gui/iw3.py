@@ -18,6 +18,15 @@ FORMATS = {
 }
 
 
+def _external_env():
+    """Environment for spawning docker, with LD_LIBRARY_PATH removed -- see external_env() in
+    src/flow.py (duplicated here rather than imported: this module is kept self-contained, with
+    no dependency on the engine, like the rest of src/gui/iw3.py's design)."""
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def docker_available():
     return shutil.which("docker") is not None
 
@@ -26,7 +35,8 @@ def nunif_image_available():
     if not docker_available():
         return False
     try:
-        out = subprocess.run(["docker", "images", "-q", IMAGE], capture_output=True, text=True, timeout=10)
+        out = subprocess.run(["docker", "images", "-q", IMAGE], capture_output=True, text=True, timeout=10,
+                             env=_external_env())
         return bool(out.stdout.strip())
     except Exception:
         return False
@@ -72,7 +82,8 @@ def convert_to_3d(video_path, out_dir, fmt="Full SBS", use_gpu=True, progress=No
     flag = FORMATS.get(fmt, "")
     if flag:
         cmd.append(flag)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             env=_external_env())
     lines = []
     for line in proc.stdout:
         line = line.rstrip("\n")
@@ -102,6 +113,6 @@ def cancel_conversion(container_name):
     if not container_name:
         return
     try:
-        subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=10)
+        subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=10, env=_external_env())
     except Exception:
         pass

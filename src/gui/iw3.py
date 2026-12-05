@@ -5,8 +5,29 @@ this project does not ship or train any model)."""
 import os
 import shutil
 import subprocess
+import tempfile
 
 IMAGE = "nunif"
+
+# Builds the IMAGE from nagadomi/nunif's own source, exactly as documented by that project --
+# see install_nunif_image() below for why this project builds it at all instead of only
+# documenting the steps.
+NUNIF_DOCKERFILE = """FROM nvidia/cuda:12.8.1-base-ubuntu24.04
+LABEL maintainer="nagadomi <https://github.com/nagadomi>"
+
+RUN apt-get update -y && apt-get install -y git-core python3-dev python3-pip libmagickwand-dev libraqm-dev
+
+RUN git clone https://github.com/nagadomi/nunif.git /root/nunif && \\
+    cd /root/nunif && \\
+    pip3 install --break-system-packages -r requirements-torch.txt && \\
+    pip3 install --break-system-packages -r requirements.txt && \\
+    pip3 install --break-system-packages -r requirements-dev.txt && \\
+    python3 -m waifu2x.download_models && \\
+    python3 -m waifu2x.web.webgen.gen && \\
+    python3 -m iw3.download_models
+
+WORKDIR /root/nunif
+"""
 
 # User-facing format name -> iw3 CLI flag (empty string = iw3's own default, Full SBS).
 FORMATS = {
@@ -116,3 +137,48 @@ def cancel_conversion(container_name):
         subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=10, env=_external_env())
     except Exception:
         pass
+
+
+def install_nunif_image(progress=None, proc_holder=None):
+    """Builds IMAGE by running the same `docker build` a user would otherwise have to type by
+    hand, from the Dockerfile above (which just clones nagadomi/nunif and follows its own
+    install instructions). Deliberate, documented exception to this project's no-AI rule: this
+    is the one place funautoscripter's own code fetches/builds something that ends up
+    containing a trained model -- see "3D Conversion" in CLAUDE.md. It happens entirely inside
+    the Docker build (our own Python process never imports torch or any model), and only runs
+    when the user explicitly clicks "Install dependencies"; nothing calls this automatically.
+
+    progress(line), if given, is called with each line of `docker build`'s output. proc_holder,
+    if given, is a dict this function fills with proc_holder["proc"] = the build's
+    subprocess.Popen, so a caller on another thread can cancel it (see cancel_install).
+    Raises RuntimeError if docker is missing or the build fails or is cancelled.
+    """
+    if not docker_available():
+        raise RuntimeError("docker not found on PATH")
+    build_dir = tempfile.mkdtemp(prefix="funautoscripter_nunif_build_")
+    try:
+        with open(os.path.join(build_dir, "Dockerfile"), "w") as f:
+            f.write(NUNIF_DOCKERFILE)
+        proc = subprocess.Popen(["docker", "build", "-t", IMAGE, "."], cwd=build_dir,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 bufsize=1, env=_external_env())
+        if proc_holder is not None:
+            proc_holder["proc"] = proc
+        lines = []
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            lines.append(line)
+            if progress:
+                progress(line)
+        proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError("docker build failed:\n" + "\n".join(lines[-20:]))
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+
+def cancel_install(proc_holder):
+    """Stops a build started with install_nunif_image(proc_holder=this dict)."""
+    proc = (proc_holder or {}).get("proc")
+    if proc and proc.poll() is None:
+        proc.terminate()

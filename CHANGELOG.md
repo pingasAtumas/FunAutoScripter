@@ -4,6 +4,10 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+## v2.3.4 - 2026-12-05
+
+- GUI: added an "Install dependencies" button to the 3D Conversion window, shown when Docker is present but the `nunif` image isn't. Builds it with `docker build` from a Dockerfile that clones [nagadomi/nunif](https://github.com/nagadomi/nunif) and follows its own install steps (`iw3.install_nunif_image()`, `src/gui/iw3.py`) — the same command a user would otherwise have to find and type by hand. Streams build output to a log window and is cancellable. This is a deliberate, documented exception to the no-AI rule (see `CLAUDE.md`): it only runs on an explicit click, builds exactly what the user would have built themselves, and this project's own code still never imports torch or any model.
+
 ## v2.3.3 - 2026-12-05
 
 - Fixed: `--hwaccel` could silently decode entirely on CPU with the GPU idle, for some codecs. Root cause: it requested `-hwaccel auto`, which only accelerates whichever decoder ffmpeg happens to pick for the codec -- for AV1, ffmpeg's default pick is `libdav1d`, a CPU-only decoder with no hardware path, so `auto` never got a chance to accelerate anything (confirmed via ffmpeg's own decoder-selection log). `decode_cmd()` (`src/flow.py`) now requests `-hwaccel cuda` explicitly when `nvidia-smi` is found, which makes ffmpeg pick a hardware-capable decoder for the codec up front; other systems still get `-hwaccel auto`. Measured on a 4320x2160 AV1 clip: ~5x less CPU time (18.7s vs 92.3s for 2000 frames) and faster overall (31.7s vs 47.8s real time).

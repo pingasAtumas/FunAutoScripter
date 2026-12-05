@@ -123,6 +123,16 @@ class App:
         self.iw3_queue_running = False
         self.iw3_cancelled = False
         self._iw3_row_count = 0
+        # "Install dependencies" button state (builds the nunif docker image, see
+        # iw3.install_nunif_image). _iw3_status_cache holds (docker_available, nunif_available),
+        # refreshed once at panel build and again after an install finishes -- not every frame,
+        # since both checks spawn a subprocess.
+        self._iw3_status_cache = (False, False)
+        self.iw3_install_running = False
+        self.iw3_install_done = False
+        self.iw3_install_log = []
+        self.iw3_install_error = None
+        self.iw3_install_proc = {}
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -2943,11 +2953,24 @@ class App:
                           ".funscript alongside each result. One shared queue: add videos here, "
                           "from the Folder tab ('Queue selected for 3D'), or via the Online tab's "
                           "'convert to 3D after processing' option.", wrap=320)
-        if not iw3.docker_available():
-            self.txt("warn", "docker not found on PATH.", wrap=320)
-        elif not iw3.nunif_image_available():
-            self.txt("warn", "docker image 'nunif' not found — build it first "
-                             "(see /home/raulc/Programs/iw3/).", wrap=320)
+        self._iw3_status_cache = (iw3.docker_available(), iw3.nunif_image_available())
+        docker_ok, nunif_ok = self._iw3_status_cache
+        self.txt("warn", "docker not found on PATH." if not docker_ok else
+                          "docker image 'nunif' not found." if not nunif_ok else "",
+                 tag="iw3_image_warn", wrap=320, show=not nunif_ok)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Install dependencies", tag="btn_iw3_install", width=230,
+                           show=docker_ok and not nunif_ok, callback=lambda: self.start_iw3_install())
+            dpg.add_button(label="Cancel", tag="btn_iw3_install_cancel", width=-1, show=False,
+                           callback=lambda: self.cancel_iw3_install())
+        with dpg.tooltip("btn_iw3_install"):
+            dpg.add_text("Builds the 'nunif' docker image from nagadomi/nunif's own source on\n"
+                         "GitHub (clones it, installs PyTorch, downloads its depth-estimation\n"
+                         "model) -- the same thing as running the equivalent docker build by\n"
+                         "hand. Needs internet and a few GB of disk; can take several minutes.",
+                         wrap=360)
+        with dpg.child_window(tag="iw3_install_log_win", width=-1, height=120, border=True, show=False):
+            dpg.add_text("", tag="iw3_install_log_text", wrap=0)
         with dpg.group(horizontal=True):
             dpg.add_input_text(tag="p_iw3_video", width=200, hint="video to add")
             dpg.add_button(label="Browse", callback=lambda: dpg.show_item("dlg_iw3_video"))
@@ -3075,6 +3098,49 @@ class App:
             if entry["stage"] == "converting" and entry.get("container"):
                 iw3.cancel_conversion(entry["container"])
         self.status = "cancelling 3D conversion queue..."
+
+    def start_iw3_install(self):
+        if self.iw3_install_running:
+            return
+        self.iw3_install_running = True
+        self.iw3_install_log = []
+        self.iw3_install_error = None
+        self.iw3_install_proc = {}
+        self._refresh_iw3_install_widgets()
+        self.status = "building nunif docker image (this can take several minutes)..."
+        threading.Thread(target=self._iw3_install_worker, daemon=True).start()
+
+    def _iw3_install_worker(self):
+        try:
+            iw3.install_nunif_image(progress=self.iw3_install_log.append, proc_holder=self.iw3_install_proc)
+        except Exception as e:
+            self.iw3_install_error = str(e)
+        self.iw3_install_running = False
+        self.iw3_install_done = True
+
+    def cancel_iw3_install(self):
+        iw3.cancel_install(self.iw3_install_proc)
+        self.status = "cancelling dependency install..."
+
+    def _refresh_iw3_install_widgets(self):
+        """Updates the "Install dependencies" button/warning/log from cached state -- called on
+        panel build, when install starts/finishes, and each tick while a build is running (for
+        the log). Does not itself re-check docker/nunif (that spawns a subprocess; see
+        _iw3_status_cache)."""
+        docker_ok, nunif_ok = self._iw3_status_cache
+        if dpg.does_item_exist("iw3_image_warn"):
+            dpg.set_value("iw3_image_warn", "docker not found on PATH." if not docker_ok else
+                          "docker image 'nunif' not found." if not nunif_ok else "")
+            dpg.configure_item("iw3_image_warn", show=not nunif_ok)
+        if dpg.does_item_exist("btn_iw3_install"):
+            dpg.configure_item("btn_iw3_install", show=docker_ok and not nunif_ok and not self.iw3_install_running)
+        if dpg.does_item_exist("btn_iw3_install_cancel"):
+            dpg.configure_item("btn_iw3_install_cancel", show=self.iw3_install_running)
+        if dpg.does_item_exist("iw3_install_log_win"):
+            dpg.configure_item("iw3_install_log_win", show=self.iw3_install_running or bool(self.iw3_install_log))
+        if dpg.does_item_exist("iw3_install_log_text"):
+            dpg.set_value("iw3_install_log_text", "\n".join(self.iw3_install_log[-200:]))
+            self._scroll_log_to_bottom("iw3_install_log_win")
 
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
@@ -3934,6 +4000,14 @@ class App:
                           ("idle" if self.iw3_items else ""))
         if dpg.does_item_exist("btn_iw3_cancel"):
             dpg.configure_item("btn_iw3_cancel", show=iw3_active)
+        if self.iw3_install_done:
+            self.iw3_install_done = False
+            self._iw3_status_cache = (iw3.docker_available(), iw3.nunif_image_available())
+            self.status = ("dependency install failed: " + self.iw3_install_error[:150]
+                            if self.iw3_install_error else "nunif image installed")
+            self._refresh_iw3_install_widgets()
+        elif self.iw3_install_running:
+            self._refresh_iw3_install_widgets()
         if self.refresh_dirs:
             for d in list(self.refresh_dirs):
                 self._refresh_folder_dir(d)

@@ -44,7 +44,7 @@ If you just want to run the app download the funautoscripter-gui.exe for windows
 - **Chapter system** — split a video into chapters with different zoom/region settings via `--chapters`
 - **GUI** — `funautoscripter_gui.py` (DearPyGui) with live parameter sliders, timeline, video preview and batch mode
 - **Online pipeline queue** — the GUI's Online window downloads a video or playlist URL with `yt-dlp` (several at once), optionally scripts each one and/or converts it to 3D afterward, all through one queue
-- **2D→3D conversion queue** — the GUI's 3D Conversion window runs [iw3](https://github.com/nagadomi/nunif) via Docker to convert already-scripted 2D video(s) to 3D, pairing each output with a renamed copy of its `.funscript`; one shared queue fed from that window, from the Folder window ("Queue selected for 3D") or from the Online window's "convert to 3D after processing"
+- **2D→3D conversion queue** — the GUI's 3D Conversion window runs [iw3](https://github.com/nagadomi/nunif) via Docker to convert already-scripted 2D video(s) to 3D, pairing each output with a renamed copy of its `.funscript`; one shared queue fed from that window, from the Folder window ("Queue selected for 3D") or from the Online window's "convert to 3D after processing". If Docker is installed but the required `nunif` image isn't built yet, an "Install dependencies" button builds it
 - **Parameter tuning** — `tune.py` optimises signal parameters against a folder of reference funscripts using Gauss-Newton / Levenberg-Marquardt; outputs a GUI preset directly
 
 ## Key Parameters

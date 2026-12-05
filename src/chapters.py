@@ -6,8 +6,8 @@ import threading
 
 import numpy as np
 
+from . import audio
 from .flow import log, probe, cache_path, cache_key, cache_valid, load_or_extract
-from .roi import choose_rois, chapter_axis
 from .signal import compute, build_a2, velocity, to_position, normalise, enhance, post_enhance, keyframes
 from .output import write_funscript
 
@@ -169,7 +169,8 @@ def process_chapters(a, chs, progress=None):
         dx, dy, mag = flow_for(b, progress)
         if len(mag) < 2:
             continue
-        r = compute(b, dx, dy, mag, a2=build_a2(b))
+        energy = audio.energy_for(b) if b.axis_ref == "audio" else None
+        r = compute(b, dx, dy, mag, a2=build_a2(b), energy=energy)
         end_ms = (chs[i + 1]["start"] * 1000.0) if i + 1 < len(chs) else float("inf")
         pts += [(t, p) for t, p in r["pts"] if t < end_ms]
         if dual and "pts2" in r:
@@ -351,17 +352,12 @@ def detect_chapters(dx, dy, mag, fps, a):
     chs = []
     for i, (f, why) in enumerate(starts):
         f1 = starts[i + 1][0] if i + 1 < len(starts) else T
+        # axis_ref is left at None ("inherit from settings"): mode "chapter" (the default) already
+        # recomputes this same per-chapter axis dynamically at compute time via chapter_axis(), so
+        # freezing an angle here bought nothing and silently overrode the global axis-ref setting
+        # (every chapter's own axis_ref always wins over it) -- including blocking "audio" mode.
         c = {"start": round(f / fps, 2), "zoom": a.zoom, "region": a.region, "invert": False,
-             "axis_ref": "chapter", "why": why}
-        if f1 - f >= 5:
-            sub = (dx[f:f1], dy[f:f1], mag[f:f1])
-            try:
-                wins, rois, rh, rw = choose_rois(*sub, [0, f1 - f], fps, a)
-                u = chapter_axis(*sub, wins, rois, rh, rw, fps, a)
-            except Exception:
-                u = None
-            if u is not None:
-                c["axis_ref"] = str(int(round(np.degrees(np.arctan2(u[1], u[0])))) % 360)
+             "axis_ref": None, "why": why}
         chs.append(c)
     return chs
 
@@ -389,7 +385,8 @@ def resolve_chapters(a, load_flow):
         return [], None
     flow = load_flow()
     chs = detect_chapters(flow[0], flow[1], flow[2], a.fps, a)
-    log("chapters detected: " + ", ".join(f"{c['start']:.1f}s ({c['why']}, 100 towards {c['axis_ref']})" for c in chs))
+    log("chapters detected: " + ", ".join(
+        f"{c['start']:.1f}s ({c['why']}, 100 towards {c['axis_ref'] or 'settings'})" for c in chs))
     if len(chs) > 1:
         mine = True
         if os.path.exists(path):

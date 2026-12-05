@@ -35,8 +35,10 @@ PARAMS = [
     ("Region", "candidates", "region candidates evaluated", "int", 3, 12, "%d", "c"),
     ("Region", "axis", "axis", "combo", None, ["auto", "angle"], None, "c"),
     ("Region", "axis_angle", "angle (degrees)", "float", 0.0, 360.0, "%.1f", "c"),
-    ("Region", "axis_ref", "100 points to", "combo", None, ["chapter", "down", "up", "left", "right", "auto"], None, "c"),
+    ("Region", "axis_ref", "100 points to", "combo", None, ["chapter", "down", "up", "left", "right", "auto", "audio"], None, "c"),
     ("Region", "axis_margin", "direction margin", "float", 0.0, 0.9, "%.2f", "c"),
+    ("Region", "audio_margin", "audio loudness margin", "float", 1.0, 3.0, "%.2f", "c"),
+    ("Region", "audio_min_segments", "audio min segments", "int", 1, 10, "%d", "c"),
     ("Region", "axis_lock", "axis lock (deg)", "float", 0.0, 90.0, "%.0f", "c"),
     ("Region", "noise", "noise (px/frame)", "float", 0.0, 0.3, "%.3f", "c"),
     ("Signal", "bg_subtract", "background subtract", "float", 0.0, 1.0, "%.2f", "c"),
@@ -138,8 +140,10 @@ TIPS = {
     "candidates": "Number of region candidates evaluated per window. Higher = more thorough but slower region selection.",
     "axis": "auto follows the principal direction of motion (PCA). angle locks the axis to a fixed screen angle set by the slider below (90 deg = vertical).",
     "axis_angle": "Forced axis angle in screen degrees (0 = right, 90 = down, 180 = left, 270 = up). Only used when axis = angle.",
-    "axis_ref": "Which end of the axis is 100. chapter uses the chapter's dominant direction, down/up/left/right fix a screen direction, auto only follows the previous window. Each chapter can have its own.",
+    "axis_ref": "Which end of the axis is 100. chapter uses the chapter's dominant direction, down/up/left/right fix a screen direction, auto only follows the previous window, audio resolves it from which half-stroke is louder (falls back to chapter if not confident). Each chapter can have its own.",
     "axis_margin": "If a window's axis is nearly perpendicular to the reference (cosine below this), the direction is ambiguous and follows the previous window.",
+    "audio_margin": "axis-ref audio: minimum loudness ratio between the two stroke directions before trusting audio for direction.",
+    "audio_min_segments": "axis-ref audio: minimum half-strokes required in each direction before trusting audio.",
     "axis_lock": "How strongly to lock the tracking axis to the chapter's dominant direction. 0 = no locking (default, current behaviour). 90 = always use chapter axis regardless of local motion. Applied to both ROI selection and per-window PCA.",
     "noise": "Optical flow noise floor, in pixels per frame. Values below this are ignored.",
     "bg_subtract": "Subtracts the per-frame spatial median of the optical flow to remove camera motion (pan, tilt, shake). The median is dominated by the background as long as the subject occupies less than half the frame. 0 disables. 1.0 fully removes the estimated camera motion. Values between 0 and 1 blend the correction.",
@@ -278,8 +282,9 @@ TIPS_UI = {
     "btn_bulk": "Processes the marked videos one after another.",
     "btn_bulk_apply": "Redoes the funscript for marked videos using current settings, only from cached flow. Never computes flow: videos without valid cache for the current width, cell and fps are skipped and shown in the summary. Also redoes videos that already have a script.",
     "ov_mode": "Which quantity colours the timeline. Hover over (?) to see each one.",
+    "audio_axinfo": "Debug info for --axis-ref audio: the loudness ratio between the two stroke directions, how many half-strokes were measured on each side, and whether the result was trusted or the chapter convention was kept instead.",
 }
-AXMODES = ["(from settings)", "chapter", "down", "up", "left", "right", "auto", "angle"]
+AXMODES = ["(from settings)", "chapter", "down", "up", "left", "right", "auto", "audio", "angle"]
 SEL_MODES = [("none", "Automatic"), ("region", "Region (tracked area)"),
              ("zoom", "Crop (before analysis)"), ("axis", "Direction (where 100 points)")]
 CROPS = {"full video": None, "SBS, left half": "left", "SBS, right half": "right",

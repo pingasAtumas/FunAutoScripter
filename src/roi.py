@@ -318,7 +318,7 @@ def choose_rois(dx, dy, mag, bounds, fps, a, dbg=None, chap_axis=None):
 # "chapter" computes it from the chapter's own motion (see chapter_axis), "auto" is just
 # continuity with the previous window (old behaviour). Neither has a fixed direction.
 AXIS_REFS = {"chapter": None, "down": (0.0, 1.0), "up": (0.0, -1.0), "right": (1.0, 0.0),
-             "left": (-1.0, 0.0), "auto": None}
+             "left": (-1.0, 0.0), "auto": None, "audio": None}
 
 
 def axis_vec(mode):
@@ -365,3 +365,64 @@ def chapter_axis(dx, dy, mag, windows, rois, rh, rw, fps=None, a=None):
     if (uy >= 0) if abs(uy) >= 0.3 else (ux >= 0):
         ux, uy = -ux, -uy
     return ux, uy
+
+
+def audio_axis(dx, dy, mag, windows, rois, rh, rw, cref, energy, fps, a):
+    """Resolve the sign of cref (see chapter_axis) from audio loudness: --axis-ref audio.
+
+    Projects motion onto the fixed cref (one sign-consistent axis for the whole chapter, unlike
+    each window's own PCA axis) to get a scalar series whose zero-crossings are the chapter's
+    real turning points, and splits it into alternating half-stroke segments. The "plap" sound
+    normally happens at full insertion, so whichever of the two groups is consistently louder
+    becomes the +100 direction. Returns (sign, info): sign is 1 or -1 to apply to cref; info is
+    always populated (for GUI/debug display) and sign stays 1 (unchanged, falls back to the
+    chapter convention) whenever the result isn't confident.
+    """
+    margin = getattr(a, "audio_margin", 1.15)
+    min_seg = int(getattr(a, "audio_min_segments", 3))
+    if cref is None:
+        return 1, {"ok": False, "reason": "no chapter axis"}
+    if energy is None:
+        return 1, {"ok": False, "reason": "no audio track"}
+    T = len(mag)
+    ux, uy = cref
+    eps = (a.noise ** 2) * rh * rw
+    v_raw = np.zeros(T)
+    for (s, e, _), (y0, x0) in zip(windows, rois):
+        sl = (slice(s, e), slice(y0, y0 + rh), slice(x0, x0 + rw))
+        mx = dx[sl].astype(np.float64)
+        my = dy[sl].astype(np.float64)
+        w = mag[sl].astype(np.float64) ** 2
+        u = mx * ux + my * uy
+        v_raw[s:e] = (w * u).sum(axis=(1, 2)) / (w.sum(axis=(1, 2)) + eps)
+    n = min(T, len(energy))
+    if n < 2:
+        return 1, {"ok": False, "reason": "too short"}
+    v_raw, en = v_raw[:n], energy[:n]
+    signs = np.sign(v_raw)
+    signs[signs == 0] = 1
+    bounds = [0] + (np.flatnonzero(np.diff(signs) != 0) + 1).tolist() + [n]
+    segments = []
+    for s0, s1 in zip(bounds[:-1], bounds[1:]):
+        if s1 - s0 < 2:
+            continue
+        segments.append((int(s0), int(s1), int(signs[s0]), float(np.mean(en[s0:s1]))))
+    pos = [e for *_, sg, e in segments if sg > 0]
+    neg = [e for *_, sg, e in segments if sg < 0]
+    info = {"segments": segments, "n_pos": len(pos), "n_neg": len(neg)}
+    if len(pos) < min_seg or len(neg) < min_seg:
+        info.update(ok=False, reason=f"too few segments ({len(pos)} vs {len(neg)}, need {min_seg})")
+        return 1, info
+    e_pos, e_neg = float(np.median(pos)), float(np.median(neg))
+    info.update(e_pos=e_pos, e_neg=e_neg)
+    if e_pos <= 0 or e_neg <= 0:
+        info.update(ok=False, reason="silent segments")
+        return 1, info
+    ratio = max(e_pos, e_neg) / min(e_pos, e_neg)
+    info["ratio"] = ratio
+    if ratio < margin:
+        info.update(ok=False, reason=f"ratio {ratio:.2f} < margin {margin:.2f}")
+        return 1, info
+    sign = 1 if e_pos > e_neg else -1
+    info.update(ok=True, chosen_sign=sign)
+    return sign, info

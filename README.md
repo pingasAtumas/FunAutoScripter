@@ -60,6 +60,7 @@ python funautoscripter.py folder/ --recursive --overwrite
 | `--roi-score-min T` | Hard minimum effective score required to switch region |
 | `--jobs N` | Parallel flow extraction threads (0 = auto) |
 | `--chapters auto\|FILE` | Chapter definitions for mixed-scene videos |
+| `--axis-ref chapter\|down\|up\|left\|right\|auto\|audio\|DEGREES` | Which end of the motion axis is funscript 100. `audio` resolves it from which half-stroke is louder (the "plap"), falling back to `chapter` if not confident |
 
 ## Limitations
 

@@ -4,6 +4,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- Fixed: GUI audio playback (v2.3.0, below) was not actually in sync. The original design estimated ffplay's playback position from wall-clock time since the process was launched, which can never detect ffplay's own startup/seek latency (tens to a few hundred ms) -- that offset was baked into the assumption by construction, so it never got corrected and audio just lagged video indefinitely. Now grounds sync in ffplay's own periodically-reported position (parsed from its status line) instead of assuming one. Also fixes a related thrashing bug this surfaced: a correction restart itself takes real time, which immediately looked like fresh drift and re-triggered another restart forever, so audio never settled into steady playback at all -- added a cooldown after each restart before judging drift again.
+
 ## v2.3.0 - 2026-12-05
 
 - GUI: video playback now plays the video's own audio in sync (background `ffplay -nodisp -vn`), starting on play, stopping on pause, and restarting at the right position on a seek/scrub or a playback-speed change. No new dependency: reuses `ffplay`, already bundled with the required `ffmpeg`. Silently does nothing if the video has no audio track.

@@ -4,6 +4,7 @@ import copy
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -80,11 +81,17 @@ class App:
         self.last_tick = time.perf_counter()
         # audio playback in sync with the video preview: a background ffplay -nodisp -vn process,
         # restarted whenever playback (re)starts or the cursor jumps away from where it's tracking
-        # (seeking, scrubbing while playing). audio_t0/audio_wall0 are the video/wall time pair it
-        # was last (re)started at, used to detect drift without polling ffplay itself.
+        # (seeking, scrubbing while playing). ffplay's own startup/seek latency (tens to a few
+        # hundred ms for a local file) is not negligible, so sync is grounded in ffplay's own
+        # periodically-reported playback position (parsed from its status line on stderr by
+        # _audio_reader, audio_pos/audio_pos_wall below) rather than assumed from wall-clock since
+        # Popen -- the latter can never detect a startup-latency offset, since it's baked into the
+        # assumption by construction (see _sync_audio).
         self.audio_proc = None
-        self.audio_t0 = None
-        self.audio_wall0 = None
+        self.audio_gen = 0            # bumped on every (re)start; stale readers discard their reads
+        self.audio_pos = None         # last real playback position ffplay reported (seconds)
+        self.audio_pos_wall = None    # perf_counter() when audio_pos was read
+        self.audio_restarted_wall = 0.0   # perf_counter() of the last (re)start; see _sync_audio
         self.mode = "none"
         self.view = (0, 0, CW, CH)
         self.vplot_size = (0, 0)
@@ -1998,14 +2005,40 @@ class App:
             self._stop_audio()
 
     # ------------------------------------------------------------ audio playback
+    _AUDIO_POS_RE = re.compile(rb"\s*(-?\d+\.\d+)\s+M-A:")
+    _AUDIO_RESTART_COOLDOWN = 0.6  # seconds; see _sync_audio
+
     def _stop_audio(self):
+        self.audio_gen += 1  # any reader thread still running for the old process stops writing
         if self.audio_proc is not None:
             try:
                 self.audio_proc.terminate()
             except OSError:
                 pass
             self.audio_proc = None
-        self.audio_t0 = self.audio_wall0 = None
+        self.audio_pos = self.audio_pos_wall = None
+
+    def _audio_reader(self, proc, gen):
+        """Background thread: parses ffplay's status line (stderr, "<pos> M-A: ..." updated in
+        place with \\r, no \\n) for its real playback position, so sync can be grounded in where
+        audio actually is rather than assumed from wall-clock time since the process was started
+        -- ffplay's own startup/seek latency (tens to a few hundred ms) would otherwise show up as
+        a constant, never-corrected audio lag with no way to detect it from our side alone."""
+        buf = b""
+        try:
+            while True:
+                chunk = proc.stderr.read(256)
+                if not chunk:
+                    break
+                buf += chunk
+                *lines, buf = re.split(rb"[\r\n]", buf)
+                for line in lines:
+                    m = self._AUDIO_POS_RE.match(line)
+                    if m and self.audio_gen == gen:
+                        self.audio_pos = float(m.group(1))
+                        self.audio_pos_wall = time.perf_counter()
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _atempo_chain(speed):
@@ -2029,32 +2062,49 @@ class App:
         ffplay = shutil.which("ffplay")
         if not ffplay or not self.a.video:
             return
-        cmd = [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", "-vn",
+        cmd = [ffplay, "-nodisp", "-autoexit", "-loglevel", "info", "-vn",
                "-ss", f"{max(self.t, 0.0):.3f}"]
         if abs(self.speed - 1.0) > 1e-6:
             cmd += ["-af", self._atempo_chain(self.speed)]
         cmd += ["-i", self.a.video]
         try:
-            self.audio_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.audio_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except OSError:
             self.audio_proc = None
             return
-        self.audio_t0 = self.t
-        self.audio_wall0 = time.perf_counter()
+        self.audio_restarted_wall = time.perf_counter()
+        threading.Thread(target=self._audio_reader, args=(self.audio_proc, self.audio_gen),
+                         daemon=True).start()
 
     def _sync_audio(self):
         """Called every tick: starts/stops/restarts the background audio process to track
-        self.playing and self.t, tolerating small drift but restarting on a real jump (seeking
-        or scrubbing while playing, which don't themselves touch self.playing)."""
+        self.playing and self.t, tolerating small drift but restarting on a real jump (seeking,
+        scrubbing while playing, or enough plain drift accumulating) -- grounded in ffplay's own
+        reported position (audio_pos/audio_pos_wall) once available, not assumed from when the
+        process was launched (see _audio_reader for why).
+
+        A restart itself takes real wall-clock time (process spawn, demuxer/seek setup -- tens to
+        a few hundred ms), which self.t keeps advancing through regardless of audio state. Without
+        a cooldown, that gap alone reads as fresh drift and immediately re-triggers another
+        restart, forever, on every single tick -- the "fix" re-triggers the exact problem it just
+        tried to fix, so audio never settles into steady playback at all. _AUDIO_RESTART_COOLDOWN
+        gives a fresh process a moment to actually stabilize before it's judged again.
+        """
         if self.src is None or not self.playing:
             if self.audio_proc is not None:
                 self._stop_audio()
             return
         if self.audio_proc is not None and self.audio_proc.poll() is not None:
             self.audio_proc = None  # ffplay hit end of file (--autoexit) or died on its own
-        expected = (self.audio_t0 + (time.perf_counter() - self.audio_wall0) * self.speed
-                    if self.audio_proc is not None else None)
-        if self.audio_proc is None or expected is None or abs(self.t - expected) > 0.35:
+        if self.audio_proc is None:
+            self._restart_audio()
+            return
+        if self.audio_pos is None:
+            return  # just (re)started -- give the reader a moment to see the first status line
+        if time.perf_counter() - self.audio_restarted_wall < self._AUDIO_RESTART_COOLDOWN:
+            return
+        expected = self.audio_pos + (time.perf_counter() - self.audio_pos_wall) * self.speed
+        if abs(self.t - expected) > 0.2:
             self._restart_audio()
 
     def frame_step(self, n):

@@ -1289,7 +1289,12 @@ class App:
         d = r.get("audio_dbg") or {}
         segs = d.get("segments", [])
         hi_t, hi_e, lo_t, lo_e = [], [], [], []
-        louder_sign = d.get("chosen_sign") if d.get("ok") else None
+        # Which sign group is actually louder, independent of whether the result was confident
+        # enough to act on (d["ok"]/d["chosen_sign"]) -- this is a debug view of the measurement,
+        # not of the decision, so a "not confident" result must still show which side was louder.
+        pos_e = [e for _s0, _s1, sign, e in segs if sign > 0]
+        neg_e = [e for _s0, _s1, sign, e in segs if sign < 0]
+        louder_sign = (1 if np.median(pos_e) > np.median(neg_e) else -1) if pos_e and neg_e else None
         for s0, s1, sign, e in segs:
             if s1 > n:
                 continue

@@ -4,6 +4,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- Fixed: `--axis-ref audio` logged "no audio track" identically whether a video genuinely had none or ffmpeg simply failed to decode an audio stream that was there (corrupt file, unusual codec, etc.), masking real errors. Now checks for an audio stream with ffprobe first, and logs ffmpeg's actual error when decoding a stream that IS present fails.
+
 ## v2.2.0 - 2026-12-05
 
 - Added `--axis-ref audio`: resolves which end of the motion axis is funscript 100 from audio loudness instead of a fixed screen convention. Splits the chapter into half-strokes at the zero-crossings of its velocity (projected onto the chapter's own axis), compares mean audio energy between the two alternating halves, and flips the chapter direction toward the louder one (the "plap") when the two are confidently different (`--audio-margin`, `--audio-min-segments`); otherwise falls back to the `chapter` convention. Opt-in and independently cached (`<output>.audiocache.npz`, `src/audio.py`) from the flow cache — videos not using it are unaffected. See issue #9. GUI: new "audio" choice in the 100-points-to combo (and per-chapter direction mode), and a new "Audio" row in the Signals timeline showing the loudness envelope, which half-strokes were judged louder/quieter, and the trusted/fallback decision, for debugging.

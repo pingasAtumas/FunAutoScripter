@@ -21,7 +21,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import butter, sosfiltfilt, find_peaks, correlate
 
 from .flow import log
-from .roi import choose_rois, chapter_axis, axis_vec, global_axis, audio_axis
+from .roi import choose_rois, chapter_axis, axis_vec, global_axis
 
 
 def main_frequency(v, fps):
@@ -62,7 +62,7 @@ def _bp_q_filter(p, fps, f0, q):
     return sosfiltfilt(sos, p, padtype="constant")
 
 
-def velocity(dx, dy, mag, bounds, fps, a, dbg=None, energy=None):
+def velocity(dx, dy, mag, bounds, fps, a, dbg=None):
     T = len(mag)
     axis_lock = getattr(a, "axis_lock", 0.0)
     chap_ax = global_axis(dx, dy, mag) if axis_lock > 0.1 else None
@@ -72,17 +72,7 @@ def velocity(dx, dy, mag, bounds, fps, a, dbg=None, energy=None):
     eps = (a.noise ** 2) * rh * rw
     prev_axis = None
     mode = getattr(a, "axis_ref", "chapter")
-    cref = chapter_axis(dx, dy, mag, windows, rois, rh, rw, fps, a) if mode in ("chapter", "audio") else None
-    audio_dbg = None
-    if mode == "audio":
-        sign, audio_dbg = audio_axis(dx, dy, mag, windows, rois, rh, rw, cref, energy, fps, a)
-        if cref is not None:
-            cref = (sign * cref[0], sign * cref[1])
-        if audio_dbg.get("ok"):
-            log(f"axis-ref audio: ratio {audio_dbg['ratio']:.2f} ({audio_dbg['n_pos']} vs {audio_dbg['n_neg']} "
-                f"segments) -> {'flipped' if sign < 0 else 'kept'} chapter direction")
-        else:
-            log(f"axis-ref audio: not confident ({audio_dbg.get('reason')}), using chapter convention")
+    cref = chapter_axis(dx, dy, mag, windows, rois, rh, rw, fps, a) if mode == "chapter" else None
     for wi, ((s, e, _), (y0, x0)) in enumerate(zip(windows, rois)):
         sl = (slice(s, e), slice(y0, y0 + rh), slice(x0, x0 + rw))
         mx = dx[sl].astype(np.float64)
@@ -90,8 +80,8 @@ def velocity(dx, dy, mag, bounds, fps, a, dbg=None, energy=None):
         mg = mag[sl].astype(np.float64)
         w = mg ** 2
         axis_mode = getattr(a, "axis", "auto")
-        # ref is the chapter/audio/global direction reference — computed first so axis_lock can use it
-        ref = cref if mode in ("chapter", "audio") else axis_vec(mode)
+        # ref is the chapter/global direction reference — computed first so axis_lock can use it
+        ref = cref if mode == "chapter" else axis_vec(mode)
         if axis_mode == "auto":
             sxx = (w * mx * mx).sum()
             syy = (w * my * my).sum()
@@ -128,7 +118,6 @@ def velocity(dx, dy, mag, bounds, fps, a, dbg=None, energy=None):
         if dbg is not None:
             dbg[wi]["axis_flip"] = bool(flipped)
             dbg[wi]["axis_ref"] = None if ref is None else (float(ref[0]), float(ref[1]))
-            dbg[wi]["audio_dbg"] = audio_dbg
         if dbg is not None:
             dbg[wi]["axis"] = (float(ux), float(uy))
         u = mx * ux + my * uy
@@ -233,15 +222,13 @@ def keyframes(pos, fps, a):
     return res
 
 
-def compute(a, dx, dy, mag, dbg=None, a2=None, energy=None):
+def compute(a, dx, dy, mag, dbg=None, a2=None):
     """Steps 2 to 7 (fast): from the computed flow to keyframes.
 
     Writes nothing, so it works for both the CLI and the GUI.
     When a.dual_axis is True, also returns v2/p2/pos2/pts2 for the perpendicular axis.
     a2: optional separate args for the secondary axis (signal/enhancement/keyframe params only).
         None means use the same settings as a.
-    energy: audio energy envelope (one value per frame, same indexing as dx/dy/mag), only used
-        when a.axis_ref == "audio" (src/audio.py:energy_for). None otherwise.
     """
     fps = a.fps
     bg = getattr(a, "bg_subtract", 0.0)
@@ -255,7 +242,7 @@ def compute(a, dx, dy, mag, dbg=None, a2=None, energy=None):
         dy = dy - bg * gy
         mag = np.sqrt(dx ** 2 + dy ** 2)
     bounds = [0, len(mag)]
-    v, windows, rois, grid, v2 = velocity(dx, dy, mag, bounds, fps, a, dbg, energy)
+    v, windows, rois, grid, v2 = velocity(dx, dy, mag, bounds, fps, a, dbg)
     p = to_position(v, fps, a)
     if getattr(a, "bp_q", 0.0) > 0.0:
         f0 = main_frequency(v, fps)

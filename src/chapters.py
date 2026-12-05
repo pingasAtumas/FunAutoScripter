@@ -6,7 +6,6 @@ import threading
 
 import numpy as np
 
-from . import audio
 from .flow import log, probe, cache_path, cache_key, cache_valid, load_or_extract
 from .signal import compute, build_a2, velocity, to_position, normalise, enhance, post_enhance, keyframes
 from .output import write_funscript
@@ -169,8 +168,7 @@ def process_chapters(a, chs, progress=None):
         dx, dy, mag = flow_for(b, progress)
         if len(mag) < 2:
             continue
-        energy = audio.energy_for(b) if b.axis_ref == "audio" else None
-        r = compute(b, dx, dy, mag, a2=build_a2(b), energy=energy)
+        r = compute(b, dx, dy, mag, a2=build_a2(b))
         end_ms = (chs[i + 1]["start"] * 1000.0) if i + 1 < len(chs) else float("inf")
         pts += [(t, p) for t, p in r["pts"] if t < end_ms]
         if dual and "pts2" in r:
@@ -355,7 +353,7 @@ def detect_chapters(dx, dy, mag, fps, a):
         # axis_ref is left at None ("inherit from settings"): mode "chapter" (the default) already
         # recomputes this same per-chapter axis dynamically at compute time via chapter_axis(), so
         # freezing an angle here bought nothing and silently overrode the global axis-ref setting
-        # (every chapter's own axis_ref always wins over it) -- including blocking "audio" mode.
+        # (every chapter's own axis_ref always wins over it).
         c = {"start": round(f / fps, 2), "zoom": a.zoom, "region": a.region, "invert": False,
              "axis_ref": None, "why": why}
         chs.append(c)

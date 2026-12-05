@@ -468,15 +468,14 @@ class App:
             a.axis = str(float(getattr(a, "axis_angle", 90.0)))
         t0 = time.time()
         dbg = []
-        energy = fl.energy_for(a) if a.axis_ref == "audio" else None
-        r = fl.compute(a, dx, dy, mag, dbg, a2=fl.build_a2(a), energy=energy)
-        self.pending = self.derive(a, r, dbg, mag, energy)
+        r = fl.compute(a, dx, dy, mag, dbg, a2=fl.build_a2(a))
+        self.pending = self.derive(a, r, dbg, mag)
         self.compute_ms = (time.time() - t0) * 1000.0
         elapsed = time.time() - self.prog_t0
         self.status = f"ready  (done in {elapsed:.1f} s)"
         self.need_ov = True
 
-    def derive(self, a, r, dbg, mag, energy=None):
+    def derive(self, a, r, dbg, mag):
         v, windows = r["v"], r["windows"]
         T, fps = len(v), a.fps
         t = a.start + np.arange(T) / fps
@@ -509,9 +508,6 @@ class App:
         out["flip_t"] = [float(t[windows[k][0]]) for k, d in enumerate(dbg) if d.get("axis_flip")]
         out["switch_t"] = [float(t[windows[d["window"]][0]]) for d in dbg
                            if d["switched"] and d["prev"] is not None]
-        out["audio_energy"] = energy
-        out["audio_dbg"] = dbg[0].get("audio_dbg") if dbg else None
-        out["axis_ref_mode"] = a.axis_ref
         return out
 
     # --------------------------------------------------------------- video
@@ -954,7 +950,7 @@ class App:
             dpg.configure_item(item, color=sp[kind])
         for tag in self.series_rgb:
             self.bind_series(tag)
-        for i in range(3):
+        for i in range(2):
             if dpg.does_item_exist(f"ph{i}"):
                 dpg.configure_item(f"ph{i}", color=list(sp["fg"]) + [200])
         for n in THEMES:
@@ -1175,7 +1171,7 @@ class App:
         self.render_group_rows("Auto Chapters")
 
     def build_timeline(self):
-        names = ["Integral", "Script", "Audio"]
+        names = ["Integral", "Script"]
         with dpg.group(horizontal=True):
             dpg.add_slider_float(label="follow width (s)", tag="follow_w", default_value=20.0, min_value=3.0,
                                  max_value=120.0, format="%.0f", width=140,
@@ -1185,17 +1181,17 @@ class App:
             dpg.add_radio_button(["Primary", "Secondary"], tag="ax_view", horizontal=True,
                                  default_value="Primary", callback=self.on_ax_view)
             dpg.add_text("", tag="ax_view_label", color=(180, 180, 180))
-        with dpg.subplots(3, 1, tag="subs", width=-1, height=-1, link_all_x=True, no_title=True,
-                          row_ratios=[1.0, 1.4, 0.8]):
+        with dpg.subplots(2, 1, tag="subs", width=-1, height=-1, link_all_x=True, no_title=True,
+                          row_ratios=[1.0, 1.4]):
             for i, name in enumerate(names):
                 with dpg.plot(tag=f"pl{i}", no_title=True, no_box_select=True):
                     dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                     # time ticks only on the last row; others gain height (x axis is shared)
-                    dpg.add_plot_axis(dpg.mvXAxis, tag=f"tx{i}", no_label=True, no_tick_labels=(i < len(names) - 1))
+                    dpg.add_plot_axis(dpg.mvXAxis, tag=f"tx{i}", no_label=True, no_tick_labels=(i < 1))
                     # range_fit: vertical scale adjusts only to points in the visible time range.
                     # Without this, the integral (which has drift) squashes the signal of interest.
-                    with dpg.plot_axis(dpg.mvYAxis, tag=f"ty{i}", label=name, auto_fit=(i != 1),
-                                       range_fit=(i != 1)):
+                    with dpg.plot_axis(dpg.mvYAxis, tag=f"ty{i}", label=name, auto_fit=(i == 0),
+                                       range_fit=(i == 0)):
                         pass
                     if i == 0:
                         dpg.add_plot_axis(dpg.mvYAxis2, tag="ty0b", label="raw", auto_fit=True, range_fit=True,
@@ -1212,13 +1208,6 @@ class App:
         self.series_rgb["s_raw"] = ((90, 150, 255), 1.0)
         dpg.add_scatter_series([0.0], [0.0], label="keyframes", tag="s_kf", parent="ty1")
         dpg.set_axis_limits("ty1", -3.0, 103.0)
-        # --axis-ref audio debug: the loudness envelope and which half-strokes it judged louder/quieter
-        # (scatter series get the default per-series colour cycling — line_theme only styles mvLineSeries)
-        dpg.add_line_series([0.0, 1.0], [0.0, 0.0], label="energy", tag="s_audio", parent="ty2")
-        self.series_rgb["s_audio"] = ((150, 150, 150), 1.0)
-        dpg.add_scatter_series([0.0], [0.0], label="louder half", tag="s_audio_hi", parent="ty2")
-        dpg.add_scatter_series([0.0], [0.0], label="quieter half", tag="s_audio_lo", parent="ty2")
-        self.txt("muted", "", tag="audio_axinfo", wrap=0)
 
     def on_resize(self):
         pass
@@ -1259,58 +1248,7 @@ class App:
             suffix = fl.AXIS_SUFFIX.get(axis_id, "")
             label = f"({axis_id} – {suffix})" if suffix else f"({axis_id} – stroke)"
             dpg.set_value("ax_view_label", label)
-        self._update_audio_timeline(r, tl)
         self.dirty_view = True
-
-    def _update_audio_timeline(self, r, tl):
-        """--axis-ref audio debug row: loudness envelope plus which half-strokes it judged
-        louder/quieter, and a one-line summary of whether the result was trusted."""
-        energy = r.get("audio_energy")
-        d0 = r.get("audio_dbg")
-        if energy is None:
-            dpg.set_value("s_audio", [[0.0], [0.0]])
-            dpg.set_value("s_audio_hi", [[], []])
-            dpg.set_value("s_audio_lo", [[], []])
-            if d0 is not None:
-                # axis-ref IS "audio" for this chapter but there's no energy array -- audio_axis
-                # already filled in why (e.g. "no audio track")
-                info = f"audio: {d0['reason']}"
-            else:
-                # axis-ref isn't "audio" for this chapter -- most often because a chapter's own
-                # direction override (e.g. from auto chapter detection, which pins every chapter
-                # to a fixed angle) takes priority over the global "100 points to" setting. Say so,
-                # since an unexplained blank row here reads as broken rather than "not active".
-                mode = r.get("axis_ref_mode", "chapter")
-                info = f'audio: not active for this chapter (100 points to "{mode}")'
-            dpg.set_value("audio_axinfo", info)
-            return
-        n = min(len(tl), len(energy))
-        dpg.set_value("s_audio", [tl[:n], energy[:n].tolist()])
-        d = r.get("audio_dbg") or {}
-        segs = d.get("segments", [])
-        hi_t, hi_e, lo_t, lo_e = [], [], [], []
-        # Which sign group is actually louder, independent of whether the result was confident
-        # enough to act on (d["ok"]/d["chosen_sign"]) -- this is a debug view of the measurement,
-        # not of the decision, so a "not confident" result must still show which side was louder.
-        pos_e = [e for _s0, _s1, sign, e in segs if sign > 0]
-        neg_e = [e for _s0, _s1, sign, e in segs if sign < 0]
-        louder_sign = (1 if np.median(pos_e) > np.median(neg_e) else -1) if pos_e and neg_e else None
-        for s0, s1, sign, e in segs:
-            if s1 > n:
-                continue
-            mid_t = tl[(s0 + s1) // 2]
-            if louder_sign is not None and sign == louder_sign:
-                hi_t.append(mid_t); hi_e.append(e)
-            else:
-                lo_t.append(mid_t); lo_e.append(e)
-        dpg.set_value("s_audio_hi", [hi_t, hi_e])
-        dpg.set_value("s_audio_lo", [lo_t, lo_e])
-        if d.get("ok"):
-            info = (f"audio: ratio {d['ratio']:.2f} ({d['n_pos']} vs {d['n_neg']} segments) -> "
-                    f"{'flipped' if d['chosen_sign'] < 0 else 'kept'} chapter direction")
-        else:
-            info = f"audio: not confident ({d.get('reason', 'unknown')}), kept chapter direction"
-        dpg.set_value("audio_axinfo", info)
 
     # --------------------------------------------- overview timeline
     def build_overview(self):
@@ -1512,7 +1450,7 @@ class App:
         self.playing = False
         self.set_time(t)
         wd = dpg.get_value("follow_w")
-        for i in range(3):
+        for i in range(2):
             dpg.set_axis_limits(f"tx{i}", self.t - wd * 0.5, self.t + wd * 0.5)
 
     def handle_overview(self):
@@ -2598,7 +2536,7 @@ class App:
             fs_arr = np.interp(t_arr, kx, ky)
             dpg.set_value("s_fs", [t_arr.tolist(), fs_arr.tolist()])
             span = max(t1 - t0, 1.0)
-            for i in range(3):
+            for i in range(2):
                 dpg.set_axis_limits(f"tx{i}", t0, t0 + min(span, 25.0))
 
     def activate(self, i, jump=True):
@@ -3622,7 +3560,7 @@ class App:
             self.fresh = False
             self.t = float(t[0])
             span = float(t[-1] - t[0])
-            for i in range(3):
+            for i in range(2):
                 dpg.set_axis_limits(f"tx{i}", float(t[0]), float(t[0] + min(span, 25.0)))
             if self.tempo_ini is not None:
                 self.t = float(t[0] + self.tempo_ini)
@@ -3786,12 +3724,9 @@ class App:
             deg = int(round(np.degrees(np.arctan2(ref[1], ref[0])))) % 360
             c = self.chapters[self.active]
             lbl = self._angle_label(deg)
-            mode = "audio" if d.get("audio_dbg") is not None else ("chapter" if c.get("axis_ref") else "computed")
-            txt = f"{lbl} ({deg}°)  ({mode})"
+            txt = f"{lbl} ({deg}°)  ({'chapter' if c.get('axis_ref') else 'computed'})"
             fl.put(img, txt, (cx + R + 12, cy + 4), 0.4, CY)
-            source = ("resolved from audio" if mode == "audio" else
-                      "set in this chapter" if c.get("axis_ref") else "computed from motion")
-            info = f"in effect: 100 → {lbl} ({deg}°)  ({source})"
+            info = f"in effect: 100 → {lbl} ({deg}°)  ({'set in this chapter' if c.get('axis_ref') else 'computed from motion'})"
             if info != self.axinfo:
                 self.axinfo = info
                 dpg.set_value("chap_axinfo", info)
@@ -4052,11 +3987,11 @@ class App:
             elif self.src is not None:
                 dpg.set_value("t_label", f"{self.t:.2f} s")
             if time.time() > self.drag_until:
-                for i in range(3):
+                for i in range(2):
                     dpg.set_value(f"ph{i}", self.t)
             if self.playing:
                 lo = self.t - dpg.get_value("follow_w") * 0.5
-                for i in range(3):
+                for i in range(2):
                     dpg.set_axis_limits(f"tx{i}", lo, lo + dpg.get_value("follow_w"))
 
     def step(self):

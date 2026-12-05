@@ -4,6 +4,9 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+## v2.3.0 - 2026-12-05
+
+- GUI: video playback now plays the video's own audio in sync (background `ffplay -nodisp -vn`), starting on play, stopping on pause, and restarting at the right position on a seek/scrub or a playback-speed change. No new dependency: reuses `ffplay`, already bundled with the required `ffmpeg`. Silently does nothing if the video has no audio track.
 - Removed `--axis-ref audio` (added in v2.2.0, below): in practice audio loudness turned out not to be a reliable teller of stroke direction, so the feature (`src/audio.py`, the `audio` axis-ref mode, `--audio-margin`/`--audio-min-segments`, the GUI's "audio" combo entries and Signals-tab Audio debug row) is removed rather than kept around unreliable. The unrelated fix alongside it -- `detect_chapters` no longer freezing a chapter's `axis_ref` to a baked angle -- is kept, since it was a real bug independent of audio.
 
 ## v2.2.0 - 2026-12-05

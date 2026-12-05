@@ -5,6 +5,7 @@ import glob
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -77,6 +78,13 @@ class App:
         self.playing = False
         self.speed = 1.0
         self.last_tick = time.perf_counter()
+        # audio playback in sync with the video preview: a background ffplay -nodisp -vn process,
+        # restarted whenever playback (re)starts or the cursor jumps away from where it's tracking
+        # (seeking, scrubbing while playing). audio_t0/audio_wall0 are the video/wall time pair it
+        # was last (re)started at, used to detect drift without polling ffplay itself.
+        self.audio_proc = None
+        self.audio_t0 = None
+        self.audio_wall0 = None
         self.mode = "none"
         self.view = (0, 0, CW, CH)
         self.vplot_size = (0, 0)
@@ -565,6 +573,7 @@ class App:
 
     def load_video(self, path):
         a = self.a
+        self._stop_audio()
         if self.src:
             self.src.close()
         a.video = path
@@ -1975,6 +1984,8 @@ class App:
 
     def on_speed(self, sender, value):
         self.speed = float(value.rstrip("x"))
+        if self.audio_proc is not None:
+            self._restart_audio()  # new tempo: ffplay's -af is fixed at startup, not live-adjustable
 
     def on_playhead(self, sender):
         self.drag_until = time.time() + 0.25
@@ -1983,6 +1994,68 @@ class App:
     def toggle_play(self):
         self.playing = not self.playing
         self.last_tick = time.perf_counter()
+        if not self.playing:
+            self._stop_audio()
+
+    # ------------------------------------------------------------ audio playback
+    def _stop_audio(self):
+        if self.audio_proc is not None:
+            try:
+                self.audio_proc.terminate()
+            except OSError:
+                pass
+            self.audio_proc = None
+        self.audio_t0 = self.audio_wall0 = None
+
+    @staticmethod
+    def _atempo_chain(speed):
+        """ffplay's atempo filter only accepts 0.5-2.0 per instance; chain copies for other speeds."""
+        parts, s = [], speed
+        while s < 0.5 - 1e-9:
+            parts.append(0.5)
+            s /= 0.5
+        while s > 2.0 + 1e-9:
+            parts.append(2.0)
+            s /= 2.0
+        parts.append(s)
+        return ",".join(f"atempo={p:.4f}" for p in parts)
+
+    def _restart_audio(self):
+        """(Re)starts audio playback in sync with self.t: a background ffplay -nodisp -vn process,
+        seeked to the current time and sped up/down to match the speed slider. Silently does
+        nothing if ffplay isn't on PATH or the video has no audio -- this is a preview aid, never
+        required for correctness."""
+        self._stop_audio()
+        ffplay = shutil.which("ffplay")
+        if not ffplay or not self.a.video:
+            return
+        cmd = [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", "-vn",
+               "-ss", f"{max(self.t, 0.0):.3f}"]
+        if abs(self.speed - 1.0) > 1e-6:
+            cmd += ["-af", self._atempo_chain(self.speed)]
+        cmd += ["-i", self.a.video]
+        try:
+            self.audio_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self.audio_proc = None
+            return
+        self.audio_t0 = self.t
+        self.audio_wall0 = time.perf_counter()
+
+    def _sync_audio(self):
+        """Called every tick: starts/stops/restarts the background audio process to track
+        self.playing and self.t, tolerating small drift but restarting on a real jump (seeking
+        or scrubbing while playing, which don't themselves touch self.playing)."""
+        if self.src is None or not self.playing:
+            if self.audio_proc is not None:
+                self._stop_audio()
+            return
+        if self.audio_proc is not None and self.audio_proc.poll() is not None:
+            self.audio_proc = None  # ffplay hit end of file (--autoexit) or died on its own
+        expected = (self.audio_t0 + (time.perf_counter() - self.audio_wall0) * self.speed
+                    if self.audio_proc is not None else None)
+        if self.audio_proc is None or expected is None or abs(self.t - expected) > 0.35:
+            self._restart_audio()
 
     def frame_step(self, n):
         """Left and right arrow keys: one frame back or forward (signals follow the cursor)."""
@@ -3893,6 +3966,7 @@ class App:
     def tick(self):
         now = time.perf_counter()
         dt, self.last_tick = now - self.last_tick, now
+        self._sync_audio()
         if self.chap_done:
             self.chap_done = False
             self.refresh_chapters()
@@ -4016,6 +4090,7 @@ class App:
         while dpg.is_dearpygui_running():
             self.step()
             dpg.render_dearpygui_frame()
+        self._stop_audio()
         self.save_config(force=True)
         self.save_layout()
         self.alive = False

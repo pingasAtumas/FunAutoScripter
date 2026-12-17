@@ -10,12 +10,14 @@ import threading
 import time
 import numpy as np
 import cv2
+from scipy.interpolate import Akima1DInterpolator
 import dearpygui.dearpygui as dpg
 import funautoscripter as fl
 from src.gui.utils import (crop_half_rect, post_crop_rect, projection_maps, fmt_time, mix,
                             line_theme, make_theme, heat_rgb, hue_rgb,
                             nice_step, layout_path, config_path, load_config, OVERLAYS, HEAT)
-from src.gui import online, iw3
+from src.gui import online, iw3, pretranscode
+from src import realtime as rt
 from src.gui.config import (CW, CH, PALETTE_RGB, PARAMS, TIPS, TIPS_UI, AXMODES, SEL_MODES,
                             CROPS, OV_H, OV_BAND, CH_COLORS, WINDOWS, THEMES, DEFAULT_THEME,
                              PRESET_ATTRS, PARAM_BY_ATTR, BUILTIN_PRESETS, BOOT_ATTRS, CATEGORIES,
@@ -133,6 +135,51 @@ class App:
         self.iw3_install_log = []
         self.iw3_install_error = None
         self.iw3_install_proc = {}
+        # Pre-downscale: makes a smaller proxy video to work on when the source's hardware
+        # decoder OOMs (8K VR). is_proxy/proxy_source track whether the *currently open* video
+        # is itself a proxy (set in load_video()), to show the "Delete temp file" button and
+        # redirect the funscript output path back to the original. Width/encoder are plain App
+        # state (not PARAMS/pipeline args): they don't affect fl.process() at all, only this
+        # one-off button, same as theme_name.
+        self.pretranscode_width = self.cfg.get("pretranscode_width", "2560")
+        self.pretranscode_encoder = self.cfg.get("pretranscode_encoder", "auto")
+        self.pretranscode_running = False
+        self.pretranscode_cancel_batch = False   # stops a multi-video run between videos
+        self.pretranscode_done = False
+        self.pretranscode_log = []
+        self.pretranscode_error = None
+        self.pretranscode_proc = {}
+        self.is_proxy = False
+        self.proxy_source = None
+        # Real-time window: live screen capture -> the exact same self.a used by every offline
+        # slider, re-run every frame over a trailing sliding buffer (src/realtime, see
+        # CLAUDE.md's "Real-time mode") -> T-Code over a COM port. Plain App state, like
+        # pretranscode_width above -- not PARAMS/pipeline args, only this window's own controls.
+        self.rt_capture_x = int(self.cfg.get("rt_capture_x", 0))
+        self.rt_capture_y = int(self.cfg.get("rt_capture_y", 0))
+        self.rt_capture_width = int(self.cfg.get("rt_capture_width", 1280))
+        self.rt_capture_height = int(self.cfg.get("rt_capture_height", 720))
+        self.rt_fps = int(self.cfg.get("rt_fps", 60))
+        self.rt_buffer_s = float(self.cfg.get("rt_buffer_s", 12.0))
+        self.rt_source = None
+        self.rt_engine = None
+        self.rt_status = "idle"
+        self.rt_error = ""
+        # Live Playback window: connects a COM port and streams whatever position is currently
+        # available -- the Live Processing window's live tracking if it's running, otherwise
+        # the already-computed/loaded funscript (self.res["pts"]/self.res["pts2"] or
+        # self.loaded_pts), Makima-smoothed between keyframes. Two axis IDs for dual-axis.
+        self.lp_serial_port = self.cfg.get("lp_serial_port", "")
+        self.lp_baud = int(self.cfg.get("lp_baud", 115200))
+        self.lp_axis_id = self.cfg.get("lp_axis_id", "L0")
+        self.lp_axis2_id = self.cfg.get("lp_axis2_id", "L2")
+        self.lp_output = None
+        self.lp_spline = None
+        self.lp_spline2 = None
+        self.lp_times = None
+        self.lp_times2 = None
+        self._lp_spline_key = None
+        self.lp_status = "idle"
         self.captura, self.tempo_ini = captura, tempo
         self.cap_state = 0
         self.settle = 0
@@ -259,6 +306,13 @@ class App:
             "follow_w": float(dpg.get_value("follow_w")),
             "speed": dpg.get_value("p_speed"),
             "theme": self.theme_name,
+            "pretranscode_width": self.pretranscode_width,
+            "pretranscode_encoder": self.pretranscode_encoder,
+            "rt_capture_x": self.rt_capture_x, "rt_capture_y": self.rt_capture_y,
+            "rt_capture_width": self.rt_capture_width, "rt_capture_height": self.rt_capture_height,
+            "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s,
+            "lp_serial_port": self.lp_serial_port, "lp_baud": self.lp_baud,
+            "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id,
             "windows": {t: bool(dpg.get_value("mi_" + t)) for t, _, _ in WINDOWS},
             "ov_mode": dpg.get_value("ov_mode"),
             "live": dpg.get_value("p_live"),
@@ -298,7 +352,10 @@ class App:
                 "out_fov": getattr(a, "out_fov", 130.0), "yaw": getattr(a, "yaw", 0.0),
                 "pitch": getattr(a, "pitch", 0.0),
                 "projection_prescale": getattr(a, "projection_prescale", fl.PROJECTION_PRESCALE),
-                "width": a.width, "cell": a.cell, "fps": a.fps}
+                "width": a.width, "cell": a.cell, "fps": a.fps,
+                "flow_method": getattr(a, "flow_method", "farneback"),
+                "flow_winsize": getattr(a, "flow_winsize", 15),
+                "flow_dis_preset": getattr(a, "flow_dis_preset", "fast")}
 
     def cache_ok(self):
         """Is there a cached flow that matches current settings? (If so, opening the video is instant.)"""
@@ -322,7 +379,9 @@ class App:
         names = {"crop": "3D/VR crop", "vr_zoom": "VR edge crop", "zoom": "zoom",
                  "projection": "VR projection", "in_fov": "lens FOV", "out_fov": "output FOV",
                  "yaw": "VR yaw", "pitch": "VR pitch", "projection_prescale": "VR pre-remap resolution",
-                 "width": "analysis width", "cell": "cell size", "fps": "analysis fps"}
+                 "width": "analysis width", "cell": "cell size", "fps": "analysis fps",
+                 "flow_method": "flow method", "flow_winsize": "Farneback window size",
+                 "flow_dis_preset": "DIS preset"}
         return [names[k] for k in names if now[k] != self.sig[k]]
 
     def cache_mismatch(self):
@@ -331,8 +390,9 @@ class App:
         return bool(self.a.video) and not self.cache_ok() and fl.read_cache_flow_params(self.a) is not None
 
     def match_settings_to_cache(self):
-        """Copies crop/zoom/width/cell/fps from the on-disk flow cache onto current settings,
-        so the existing cache is valid again and loads instantly instead of recomputing."""
+        """Copies crop/zoom/width/cell/fps/flow_method/flow_winsize/flow_dis_preset from the
+        on-disk flow cache onto current settings, so the existing cache is valid again and loads
+        instantly instead of recomputing."""
         if not self.a.video:
             return
         params = fl.read_cache_flow_params(self.a)
@@ -345,6 +405,9 @@ class App:
         a.projection, a.in_fov, a.out_fov = params["projection"], params["in_fov"], params["out_fov"]
         a.yaw, a.pitch = params["yaw"], params["pitch"]
         a.projection_prescale = int(params["projection_prescale"])
+        a.flow_method = params["flow_method"]
+        a.flow_winsize = params["flow_winsize"]
+        a.flow_dis_preset = params["flow_dis_preset"]
         if dpg.does_item_exist("p_crop"):
             name = next((k for k, v in CROPS.items() if v == a.crop), "full video")
             dpg.set_value("p_crop", name)
@@ -365,6 +428,12 @@ class App:
             dpg.set_value("p_cell", a.cell)
         if dpg.does_item_exist("p_fps"):
             dpg.set_value("p_fps", str(a.fps))
+        if dpg.does_item_exist("p_flow_method"):
+            dpg.set_value("p_flow_method", a.flow_method)
+        if dpg.does_item_exist("p_flow_winsize"):
+            dpg.set_value("p_flow_winsize", a.flow_winsize)
+        if dpg.does_item_exist("p_flow_dis_preset"):
+            dpg.set_value("p_flow_dis_preset", a.flow_dis_preset)
         self.update_sel_text()
         self.sync_chapter()
         self.warn_key = None
@@ -578,7 +647,13 @@ class App:
         if self.src:
             self.src.close()
         a.video = path
+        real_video = pretranscode.source_for(path)
+        self.is_proxy = real_video != path
+        self.proxy_source = real_video if self.is_proxy else None
         a.output = os.path.splitext(path)[0] + ".funscript"
+        if self.is_proxy:
+            self.status = f"downscaled proxy -- funscripts saved here are also copied for {os.path.basename(real_video)}"
+        self._refresh_pretranscode_widgets()
         self.loaded_pts = self._read_funscript_pts(a.output)
         self._restore_cache_params(a)
         self.src = FrameSource(path)
@@ -767,6 +842,12 @@ class App:
             self.build_online_panel()
         with self.win("w_iw3", shown):
             self.build_iw3_panel()
+        with self.win("w_realtime", shown):
+            self.build_realtime_panel()
+        with self.win("w_pretranscode", shown):
+            self.build_pretranscode_panel()
+        with self.win("w_liveplay", shown):
+            self.build_liveplay_panel()
         with self.win("w_tl", shown, no_scrollbar=True):
             self.build_timeline()
 
@@ -1003,6 +1084,9 @@ class App:
             "w_folder": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_online": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_iw3": (max(0, W - 330), y1, 330, rh + vidctrl_h),
+            "w_realtime": (max(0, W - 330), y1, 330, rh + vidctrl_h),
+            "w_liveplay": (max(0, W - 330), y1, 330, rh + vidctrl_h),
+            "w_pretranscode": (max(0, W - 330), y1, 330, rh + vidctrl_h),
             "w_ov": (0, y1 + rh + vidctrl_h, W, ov_h),
             "w_tl": (0, y1 + rh + vidctrl_h + ov_h, W, max(200, H - (y1 + rh + vidctrl_h + ov_h))),
         }
@@ -2264,7 +2348,7 @@ class App:
                 if dual and pts2:
                     fl.write_funscript(path2, pts2)
                     extra = f" + {len(pts2)} {axis2_id}"
-                self.status = f"saved: {n}{extra} actions in {path} ({len(self.chapters)} chapters)"
+                self.status = f"saved: {n}{extra} actions in {path} ({len(self.chapters)} chapters)" + self._copy_proxy_scripts()
                 if self.folder_items:
                     self.open_path_refresh()
             except (OSError, Exception) as e:
@@ -2278,11 +2362,20 @@ class App:
             if dual and self.res.get("pts2"):
                 fl.write_funscript(path2, self.res["pts2"])
                 extra = f" + {len(self.res['pts2'])} {axis2_id}"
-            self.status = f"saved: {n}{extra} actions in {path}"
+            self.status = f"saved: {n}{extra} actions in {path}" + self._copy_proxy_scripts()
             if self.folder_items:
                 self.open_path_refresh()
         except OSError as e:
             self.status = f"error saving: {e}"
+
+    def _copy_proxy_scripts(self):
+        """If the open video is a pre-downscale proxy, copies the funscript(s) just written for
+        it to the original video's path too (see pretranscode.copy_funscripts_to_source). Returns
+        a short suffix to append to a status message, or "" if not a proxy."""
+        if not self.is_proxy:
+            return ""
+        written = pretranscode.copy_funscripts_to_source(self.a.video)
+        return f" (also copied for {os.path.basename(self.proxy_source)})" if written else ""
 
     def on_export_cfg(self, sender, app_data):
         path = app_data.get("file_path_name", "")
@@ -2988,6 +3081,349 @@ class App:
         with dpg.child_window(tag="iw3_queue_win", width=-1, height=220, border=True):
             pass
 
+    # --------------------------------------------------------- real-time (screen -> COM port)
+    def build_realtime_panel(self):
+        """Live screen capture -> the exact same self.a every offline slider already mutates,
+        re-run every frame over a trailing sliding buffer (src.realtime.SlidingWindowEngine,
+        see CLAUDE.md's "Real-time mode"). Capture + analysis only, no device/COM output here
+        at all -- that's the Live Playback window's job (and it already covers it), so this
+        window needs no serial port picked to start, and works with nothing plugged in. No
+        signal-parameter sliders live here either: highpass/lowpass/norm_window/floor/roi/
+        switch/period_weight/axis_ref/min_amp/min_interval/max_speed/invert/region are the
+        exact same ones already in the Settings window, operating on the exact same self.a --
+        starting real-time mode just points the engine at that live object instead of a copy."""
+        self.txt("muted", "Captures the screen live (wf-recorder, wlroots/Hyprland) and shows "
+                          "the live position curve, using the exact same signal settings as "
+                          "the Settings window (same self.a object) -- no separate parameters "
+                          "here, and no device/COM port needed to start. To send a computed "
+                          "funscript to a device, use the Live Playback window instead. See "
+                          "CLAUDE.md's \"Real-time mode\".", wrap=320)
+        self.txt("warn", "Disclaimer: there is real end-to-end latency (roughly one capture "
+                         "frame interval plus GUI overhead, occasionally 60-90ms) -- noticeable "
+                         "on fast motion. Linux + wlroots/Hyprland only for now; Windows and "
+                         "X11-only desktops aren't supported yet.", wrap=320)
+        self.txt("head", "Screen capture")
+        self.txt("muted", "x/y are compositor output coordinates (see `hyprctl monitors`)", wrap=320)
+        with dpg.group(horizontal=True):
+            dpg.add_input_int(label="x", default_value=self.rt_capture_x, width=90, tag="p_rt_x",
+                               callback=lambda s, v: setattr(self, "rt_capture_x", v))
+            dpg.add_input_int(label="y", default_value=self.rt_capture_y, width=90, tag="p_rt_y",
+                               callback=lambda s, v: setattr(self, "rt_capture_y", v))
+        with dpg.group(horizontal=True):
+            dpg.add_input_int(label="width", default_value=self.rt_capture_width, width=90, tag="p_rt_w",
+                               callback=lambda s, v: setattr(self, "rt_capture_width", v))
+            dpg.add_input_int(label="height", default_value=self.rt_capture_height, width=90, tag="p_rt_h",
+                               callback=lambda s, v: setattr(self, "rt_capture_height", v))
+        dpg.add_button(label="Detect focused monitor (Hyprland)", callback=lambda: self.detect_rt_monitor())
+        dpg.add_input_int(label="capture fps", default_value=self.rt_fps, width=90, tag="p_rt_fps",
+                           callback=lambda s, v: setattr(self, "rt_fps", v))
+        dpg.add_slider_float(label="buffer (s)", default_value=self.rt_buffer_s, min_value=2.0, max_value=30.0,
+                              tag="p_rt_buffer", callback=lambda s, v: setattr(self, "rt_buffer_s", v))
+        with dpg.tooltip("p_rt_buffer"):
+            dpg.add_text("How much trailing history sig.compute() re-runs over every frame.\n"
+                         "Must comfortably exceed norm_window (Settings window) so it has real\n"
+                         "history to normalise against.", wrap=360)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Start", tag="btn_rt_start", callback=lambda: self.start_realtime())
+            dpg.add_button(label="Stop", tag="btn_rt_stop", callback=lambda: self.stop_realtime())
+        self.txt("muted", "idle", tag="rt_status_text", wrap=320)
+        self.txt("muted", "While running, the Video window shows the live capture (region box "
+                          "in green) and the Signals window's filtered/signal/keyframe plots "
+                          "show the current sliding buffer -- no separate preview here.",
+                 wrap=320)
+
+    def detect_rt_monitor(self):
+        """Fills rt_capture_x/y/width/height from the focused Hyprland output (`hyprctl
+        monitors -j`). x/y default to 0, only valid on a single-monitor setup starting at the
+        origin -- on a multi-monitor layout wf-recorder rejects (0, 0) as outside every output
+        and capture silently never produces a single frame (confirmed empirically)."""
+        if not shutil.which("hyprctl"):
+            self.status = "hyprctl not found (only works on Hyprland)"
+            return
+        try:
+            import json
+            import subprocess
+            # external_env() strips LD_LIBRARY_PATH -- nix-shell exports it for DearPyGui's own
+            # OpenGL/X11 needs, inherited by every subprocess; hyprctl's dynamic linker searches
+            # it before its own RPATH, which makes it fail with a libstdc++ GLIBCXX-version
+            # mismatch when launched from inside this project's own nix-shell (confirmed).
+            out = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=5,
+                                          env=fl.external_env())
+            mons = json.loads(out)
+            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            if not mon:
+                self.status = "hyprctl reported no monitors"
+                return
+            self.rt_capture_x, self.rt_capture_y = int(mon["x"]), int(mon["y"])
+            self.rt_capture_width, self.rt_capture_height = int(mon["width"]), int(mon["height"])
+            for tag, val in (("p_rt_x", self.rt_capture_x), ("p_rt_y", self.rt_capture_y),
+                              ("p_rt_w", self.rt_capture_width), ("p_rt_h", self.rt_capture_height)):
+                if dpg.does_item_exist(tag):
+                    dpg.set_value(tag, val)
+            self.status = f"detected monitor {mon.get('name', '')}: {self.rt_capture_width}x{self.rt_capture_height}"
+        except Exception as e:
+            self.status = f"detect monitor failed: {e}"
+
+    def start_realtime(self):
+        if self.rt_engine is not None:
+            return
+        try:
+            self.rt_source = rt.ScreenSource(x=self.rt_capture_x, y=self.rt_capture_y,
+                                             width=self.rt_capture_width, height=self.rt_capture_height,
+                                             fps=self.rt_fps)
+            a = copy.copy(self.a)
+            a.fps = self.rt_fps
+            self.rt_engine = rt.SlidingWindowEngine(self.rt_source, a, output=None,
+                                                     buffer_s=self.rt_buffer_s)
+            self.rt_engine.start()
+            self.rt_status, self.rt_error = "running", ""
+        except Exception as e:
+            self.rt_status, self.rt_error = "failed to start", str(e)
+            if self.rt_source:
+                self.rt_source.close()
+                self.rt_source = None
+            self.rt_engine = None
+        self.status = self.rt_status + (f" ({self.rt_error})" if self.rt_error else "")
+
+    def stop_realtime(self):
+        if self.rt_engine:
+            self.rt_engine.stop()
+            self.rt_engine = None
+        if self.rt_source:
+            self.rt_source.close()
+            self.rt_source = None
+        self.rt_status = "idle"
+        self.status = "real-time stopped"
+        if self.res is not None:
+            self._update_timeline_axis()   # restore the offline curves the live feed overwrote
+        else:
+            for tag in ("s_p", "s_pos", "s_raw"):
+                dpg.set_value(tag, [[], []])
+            dpg.set_value("s_kf", [[], []])
+        self.dirty_view = True              # let render() repaint the Video window from self.src again
+
+    def tick_realtime(self):
+        """Called from tick(): pulls the running engine's latest frame/result into the Video
+        and Signals windows (the same widgets the offline pipeline already uses -- no separate
+        preview/plot here) and surfaces capture errors, without re-reading self.rt_engine more
+        than once -- confirmed to race with the Stop button's callback (which sets it to None)
+        and crash with a bare AttributeError if read again mid-tick."""
+        engine = self.rt_engine
+        if engine is None:
+            if dpg.does_item_exist("rt_status_text"):
+                dpg.set_value("rt_status_text", self.rt_status + (f" ({self.rt_error})" if self.rt_error else ""))
+            return
+        src_error = getattr(self.rt_source, "error", None) if self.rt_source is not None else None
+        if src_error:
+            self.rt_status = "failed: " + src_error.strip().splitlines()[-1]
+        elif self.rt_status.startswith("failed:"):
+            self.rt_status = "running"   # clears a stale failure once ScreenSource.error itself clears (a frame arrived)
+        if dpg.does_item_exist("rt_status_text"):
+            lag_ms = (time.time() - engine.latest_frame_ts) * 1000.0 if engine.latest_frame_ts else 0.0
+            dpg.set_value("rt_status_text",
+                          f"{self.rt_status}  (compute {engine.last_compute_ms:.1f} ms, "
+                          f"capture lag {lag_ms:.0f} ms)")
+        if engine.latest_frame is not None:
+            self._render_live_frame(engine)
+        if engine.latest_result is not None:
+            self._update_live_timeline(engine)
+
+    def _render_live_frame(self, engine):
+        """Writes the engine's latest captured frame (plus its region-box overlay, in green)
+        directly into self.buf, the same raw-texture buffer render() writes into for normal
+        offline playback -- the Video window displays whatever is in it either way, so this
+        needs no separate preview widget."""
+        frame = engine.latest_frame
+        gray = frame if frame.ndim == 2 else frame.mean(axis=2).astype(np.uint8)
+        h, w = gray.shape
+        s = min(CW / w, CH / h)
+        fw, fh = max(2, int(w * s)), max(2, int(h * s))
+        img = cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA)
+        ox, oy = (CW - fw) // 2, (CH - fh) // 2
+        canvas = np.full((CH, CW, 3), 24, np.uint8)
+        canvas_gray = np.full((CH, CW), 24, np.uint8)
+        canvas_gray[oy:oy + fh, ox:ox + fw] = img
+        canvas[..., 0] = canvas[..., 1] = canvas[..., 2] = canvas_gray
+        overlay = engine.latest_overlay
+        region = overlay.get("region") if overlay else None
+        if region:
+            y0, x0, rh, rw = region
+            cell = overlay["cell"]
+            aw, ah = overlay["frame_size"]   # the downscaled analysis frame's own dimensions
+            fx0, fy0, fx1, fy1 = x0 * cell / aw, y0 * cell / ah, (x0 + rw) * cell / aw, (y0 + rh) * cell / ah
+            bx0, by0 = ox + int(fx0 * w * s), oy + int(fy0 * h * s)
+            bx1, by1 = ox + int(fx1 * w * s), oy + int(fy1 * h * s)
+            cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (0, 255, 0), 2)
+        self.buf[..., :3] = canvas[..., ::-1] * (1.0 / 255.0)
+        self.buf[..., 3] = 1.0
+
+    def _update_live_timeline(self, engine):
+        """Feeds the current sliding-buffer result into the Signals window's existing plot
+        series (s_p/s_pos/s_raw/s_kf, see build_timeline()) instead of a separate live plot --
+        same widgets the offline pipeline already uses, just re-pointed at the live buffer
+        while this is running. x-axis uses frame index / fps, the same convention
+        sig.keyframes() itself uses for pts times, not real wall-clock gaps between captured
+        frames (which jitter) -- close enough since fps is the nominal, mostly-steady rate."""
+        if not dpg.does_item_exist("s_pos"):
+            return
+        r = engine.latest_result
+        fps = engine.a.fps
+        n = len(r["pos"])
+        tl = (np.arange(n) / fps).tolist()
+        dpg.set_value("s_p", [tl, r["p"].tolist()])
+        dpg.set_value("s_pos", [tl, r["pos"].tolist()])
+        dpg.set_value("s_raw", [tl, np.cumsum(r["v"]).tolist()])
+        dpg.set_value("s_fs", [[], []])
+        pts = r.get("pts") or []
+        dpg.set_value("s_kf", [[p[0] / 1000.0 for p in pts], [p[1] for p in pts]])
+        dpg.set_axis_limits("tx0", 0.0, n / fps)
+
+    # --------------------------------------------------------- live playback (COM port)
+    def build_liveplay_panel(self):
+        """Connect/Disconnect a COM port and stream whatever position is currently available on
+        it as T-Code, Makima-smoothed between keyframes for a pre-processed curve. Deliberately
+        decoupled from whether a funscript happens to be loaded: connecting just opens the
+        serial port; once connected, every tick sends whatever source is actually live right
+        now -- the Live Processing window's engine if it's running (live tracking), otherwise
+        the currently computed/loaded funscript's curve sampled at the video's own playback
+        time (pre-processed) -- see _lp_current_pos(). Two axis dropdowns, matching the app's
+        own dual-axis support (axis_id/axis2_id): axis 2 is only actually sent when a secondary
+        curve exists (self.a.dual_axis + a computed pts2, or the live engine's dual-axis
+        result), same connection, interleaved as its own T-Code lines."""
+        self.txt("muted", "Connect a COM port, then it streams whatever position is currently "
+                          "available: the Live Processing window's live tracking if that's "
+                          "running, otherwise the computed/loaded funscript sampled as this "
+                          "video plays, Makima-smoothed between keyframes.", wrap=320)
+        with dpg.group(horizontal=True):
+            dpg.add_combo(rt.list_ports(), label="port", default_value=self.lp_serial_port, width=160,
+                          tag="p_lp_port", callback=lambda s, v: setattr(self, "lp_serial_port", v))
+            dpg.add_button(label="Refresh", callback=lambda: self.refresh_lp_ports())
+        dpg.add_combo(["9600", "19200", "38400", "57600", "115200", "230400"], label="baud",
+                      default_value=str(self.lp_baud), width=160,
+                      callback=lambda s, v: setattr(self, "lp_baud", int(v)))
+        dpg.add_combo(["L0", "L1", "L2", "R0", "R1", "R2"], label="axis 1", default_value=self.lp_axis_id,
+                      width=100, callback=lambda s, v: setattr(self, "lp_axis_id", v))
+        dpg.add_combo(["L0", "L1", "L2", "R0", "R1", "R2"], label="axis 2 (dual-axis)", default_value=self.lp_axis2_id,
+                      width=100, callback=lambda s, v: setattr(self, "lp_axis2_id", v))
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Connect", tag="btn_lp_start", callback=lambda: self.connect_liveplay())
+            dpg.add_button(label="Disconnect", tag="btn_lp_stop", callback=lambda: self.disconnect_liveplay())
+        self.txt("muted", "idle", tag="lp_status_text", wrap=320)
+
+    def refresh_lp_ports(self):
+        ports = rt.list_ports()
+        if dpg.does_item_exist("p_lp_port"):
+            dpg.configure_item("p_lp_port", items=ports)
+        if self.lp_serial_port not in ports and ports:
+            self.lp_serial_port = ports[0]
+            if dpg.does_item_exist("p_lp_port"):
+                dpg.set_value("p_lp_port", self.lp_serial_port)
+
+    def _liveplay_pts(self):
+        if self.res and self.res.get("pts"):
+            return self.res["pts"]
+        return self.loaded_pts
+
+    def _ensure_lp_splines(self):
+        """(Re)fits the Makima splines for the pre-processed curve(s) only when the underlying
+        keyframe list has actually changed (compared by identity+length, cheap) -- connecting no
+        longer requires a funscript to already exist, so this has to be lazy/per-tick rather
+        than a one-time fit at connect time, and must stay cheap since it runs every tick."""
+        pts = self._liveplay_pts()
+        pts2 = self.res.get("pts2") if (self.res and getattr(self.a, "dual_axis", False)) else None
+        key = (id(pts), len(pts) if pts else 0, id(pts2), len(pts2) if pts2 else 0)
+        if key == self._lp_spline_key:
+            return
+        self._lp_spline_key = key
+        if pts and len(pts) >= 3:
+            self.lp_times = np.array([t for t, _ in pts], dtype=float)
+            self.lp_spline = Akima1DInterpolator(self.lp_times, [p for _, p in pts], method="makima")
+        else:
+            self.lp_times, self.lp_spline = None, None
+        if pts2 and len(pts2) >= 3:
+            self.lp_times2 = np.array([t for t, _ in pts2], dtype=float)
+            self.lp_spline2 = Akima1DInterpolator(self.lp_times2, [p for _, p in pts2], method="makima")
+        else:
+            self.lp_times2, self.lp_spline2 = None, None
+
+    def _lp_current_pos(self):
+        """(pos1, pos2_or_None) from whichever source is actually live right now: the Live
+        Processing engine if it's running (live tracking), else the pre-processed curve sampled
+        at the video's own playback time. Returns (None, None) if neither is available yet."""
+        engine = self.rt_engine
+        if engine is not None and engine.latest_result is not None:
+            return engine.latest_pos, engine.latest_pos2
+        self._ensure_lp_splines()
+        if self.lp_spline is None or self.src is None:
+            return None, None
+        t_ms = self.t * 1000.0
+        lo, hi = float(self.lp_times[0]), float(self.lp_times[-1])
+        pos1 = float(np.clip(self.lp_spline(np.clip(t_ms, lo, hi)), 0.0, 100.0))
+        pos2 = None
+        if self.lp_spline2 is not None:
+            lo2, hi2 = float(self.lp_times2[0]), float(self.lp_times2[-1])
+            pos2 = float(np.clip(self.lp_spline2(np.clip(t_ms, lo2, hi2)), 0.0, 100.0))
+        return pos1, pos2
+
+    def connect_liveplay(self):
+        if self.lp_output is not None:
+            return
+        if not self.lp_serial_port:
+            self.status = "pick a serial port first"
+            return
+        try:
+            self.lp_output = rt.TCodeOutput(self.lp_serial_port, baud=self.lp_baud, axis_id=self.lp_axis_id)
+            self.lp_status = "connected"
+        except Exception as e:
+            # list_ports() is only used here, to help diagnose -- NOT as a precondition for the
+            # connection attempt above: it doesn't enumerate every valid device (confirmed: a
+            # virtual pty pair used for testing, and real-world devices like Bluetooth RFCOMM
+            # ports, are often invisible to it too), so gating the attempt on membership in that
+            # list would reject legitimate ports it simply doesn't know about. A common real
+            # cause on Linux: the user isn't in the `dialout` group yet (or equivalent), so the
+            # port is visible but open() raises a permission error -- surfaced verbatim since
+            # the fix is system-specific, not guessed at.
+            ports = rt.list_ports()
+            self.lp_status = f"failed to connect: {e} (ports currently seen: {', '.join(ports) or 'none'})"
+            if self.lp_output:
+                self.lp_output.close()
+            self.lp_output = None
+        self.status = self.lp_status
+
+    def disconnect_liveplay(self):
+        if self.lp_output:
+            self.lp_output.close()
+        self.lp_output = None
+        self.lp_spline = self.lp_spline2 = None
+        self.lp_times = self.lp_times2 = None
+        self._lp_spline_key = None
+        self.lp_status = "idle"
+        self.status = "live playback disconnected"
+
+    def tick_liveplay(self):
+        """Called from tick(): while connected, sends whatever position is currently available
+        (see _lp_current_pos()) -- live tracking from the Live Processing window if it's
+        running, otherwise the pre-processed curve sampled at the video's own playback time --
+        so the device follows along regardless of which source is actually active."""
+        if dpg.does_item_exist("lp_status_text"):
+            dpg.set_value("lp_status_text", self.lp_status)
+        if self.lp_output is None:
+            return
+        pos1, pos2 = self._lp_current_pos()
+        if pos1 is not None:
+            # t_ms here is only ever used to derive the MS interval between consecutive pushes
+            # for pacing the device -- must be real wall-clock time, not self.t (video/content
+            # time): at e.g. 2x playback speed, self.t advances 2x per real second, which would
+            # tell the device "take longer than is actually elapsing" and make it lag behind.
+            now_ms = time.time() * 1000.0
+            self.lp_output.push(now_ms, pos1, axis_id=self.lp_axis_id)
+            if pos2 is not None:
+                self.lp_output.push(now_ms, pos2, axis_id=self.lp_axis2_id)
+        if self.lp_output.error:
+            err = self.lp_output.error
+            self.disconnect_liveplay()
+            self.lp_status = self.status = f"device disconnected: {err}"
+
     def on_iw3_video(self, sender, app_data):
         path = os.path.normpath(app_data.get("file_path_name") or "")
         if os.path.exists(path):
@@ -3142,6 +3578,120 @@ class App:
             dpg.set_value("iw3_install_log_text", "\n".join(self.iw3_install_log[-200:]))
             self._scroll_log_to_bottom("iw3_install_log_win")
 
+    # --------------------------------------------------------- pre-downscale
+    def build_pretranscode_panel(self):
+        self.txt("muted", "Makes a smaller, faster-to-decode copy of the open video next to "
+                          "it, for sources whose hardware decoder runs out of GPU memory at "
+                          "full resolution (e.g. 8K VR). Open the copy instead to work on it "
+                          "-- when you save, the funscript is also copied back to pair with "
+                          "this original video.", wrap=320)
+        dpg.add_combo(["1280", "1920", "2560", "3840"], label="resolution (px)",
+                     default_value=self.pretranscode_width, width=120,
+                     tag="p_pretranscode_width", callback=lambda s, v: setattr(self, "pretranscode_width", v))
+        gpu_ok = pretranscode.gpu_encoder_available()
+        dpg.add_combo(["auto", "cpu", "gpu"], label="encoder" + ("" if gpu_ok else " (no GPU found)"),
+                     default_value=self.pretranscode_encoder, width=120,
+                     tag="p_pretranscode_encoder", callback=lambda s, v: setattr(self, "pretranscode_encoder", v))
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Downscale copy for processing", tag="btn_pretranscode",
+                           show=not self.pretranscode_running, callback=lambda: self.start_pretranscode())
+            dpg.add_button(label="Cancel", tag="btn_pretranscode_cancel", show=self.pretranscode_running,
+                           callback=lambda: self.cancel_pretranscode())
+            dpg.add_button(label="Delete temp file", tag="btn_pretranscode_delete", show=self.is_proxy,
+                           callback=lambda: self.delete_pretranscode())
+        with dpg.child_window(tag="pretranscode_log_win", width=-1, height=100, border=True, show=False):
+            dpg.add_text("", tag="pretranscode_log_text", wrap=0)
+
+    def start_pretranscode(self):
+        """Downscales the single currently-open video (the Pre-downscale window's own
+        button). For marked videos in the Folder window, see downscale_selected()/
+        start_pretranscode_batch() below -- both share the same worker/state."""
+        if not self.a.video:
+            return
+        self.start_pretranscode_batch([self.a.video])
+
+    def downscale_selected(self):
+        videos = self.marked_videos()
+        if not videos:
+            self.status = "select videos first"
+            return
+        self.start_pretranscode_batch(videos)
+
+    def start_pretranscode_batch(self, videos):
+        if self.pretranscode_running or not videos:
+            return
+        self.pretranscode_running = True
+        self.pretranscode_cancel_batch = False
+        self.pretranscode_log = []
+        self.pretranscode_error = None
+        self.pretranscode_proc = {}
+        self._refresh_pretranscode_widgets()
+        self.status = f"downscaling {len(videos)} video(s)..."
+        threading.Thread(target=self._pretranscode_worker, args=(videos,), daemon=True).start()
+
+    def _pretranscode_worker(self, videos):
+        errors = []
+        for i, video in enumerate(videos):
+            if self.pretranscode_cancel_batch:
+                break
+            prefix = f"[{i + 1}/{len(videos)}] " if len(videos) > 1 else ""
+
+            def on_progress(frac, line, prefix=prefix):
+                self.pretranscode_log.append(line)
+                if frac is not None:
+                    self.status = f"{prefix}downscaling... {frac * 100:.0f}%"
+            self.pretranscode_proc = {}
+            try:
+                pretranscode.run_downscale(video, self.pretranscode_width, self.pretranscode_encoder,
+                                           progress=on_progress, proc_holder=self.pretranscode_proc)
+            except Exception as e:
+                errors.append((video, str(e)))
+        if errors and not self.pretranscode_cancel_batch:
+            self.pretranscode_error = "; ".join(f"{os.path.basename(v)}: {e}" for v, e in errors)
+        elif len(videos) > 1:
+            self.pretranscode_error = None
+        self.pretranscode_running = False
+        self.pretranscode_done = True
+
+    def cancel_pretranscode(self):
+        self.pretranscode_cancel_batch = True
+        pretranscode.cancel_downscale(self.pretranscode_proc)
+        self.status = "cancelling downscale..."
+
+    def delete_pretranscode(self):
+        """Deletes the currently open proxy video and everything generated for it (sidecar,
+        funscript, flow cache, chapters -- see pretranscode.delete_proxy), then returns the GUI
+        to its empty state -- never reloads the original (that's what the proxy is for)."""
+        if not self.is_proxy or not self.a.video:
+            return
+        proxy = self.a.video
+        if self.src:
+            self.src.close()
+            self.src = None
+        pretranscode.delete_proxy(proxy)
+        self.status = f"deleted {os.path.basename(proxy)}"
+        self.a.video = None
+        self.is_proxy = False
+        self.proxy_source = None
+        if dpg.does_item_exist("btn_pretranscode_delete"):
+            dpg.configure_item("btn_pretranscode_delete", show=False)
+        dpg.set_viewport_title("FunAutoScripter")
+
+    def _refresh_pretranscode_widgets(self):
+        """Updates the pre-downscale panel's buttons/log from current state -- called on panel
+        build and each tick while a downscale is running (for the log)."""
+        if dpg.does_item_exist("btn_pretranscode"):
+            dpg.configure_item("btn_pretranscode", show=not self.pretranscode_running)
+        if dpg.does_item_exist("btn_pretranscode_cancel"):
+            dpg.configure_item("btn_pretranscode_cancel", show=self.pretranscode_running)
+        if dpg.does_item_exist("btn_pretranscode_delete"):
+            dpg.configure_item("btn_pretranscode_delete", show=self.is_proxy and not self.pretranscode_running)
+        if dpg.does_item_exist("pretranscode_log_win"):
+            dpg.configure_item("pretranscode_log_win", show=self.pretranscode_running or bool(self.pretranscode_log))
+        if dpg.does_item_exist("pretranscode_log_text"):
+            dpg.set_value("pretranscode_log_text", "\n".join(self.pretranscode_log[-200:]))
+            self._scroll_log_to_bottom("pretranscode_log_win")
+
     # ------------------------------------------------- folder and batch
     def build_folder_panel(self):
         self.txt("head", "Folder")
@@ -3175,6 +3725,14 @@ class App:
                 dpg.add_text("Adds the marked videos that already have a .funscript to the shared\n"
                              "3D Conversion queue, using the output folder/format/GPU setting from\n"
                              "the 3D Conversion tab.", wrap=360)
+            dpg.add_separator()
+            dpg.add_button(label="Downscale selected", tag="btn_bulk_pretranscode", width=-1,
+                           callback=lambda: self.downscale_selected())
+            with dpg.tooltip("btn_bulk_pretranscode"):
+                dpg.add_text("Makes a <name>.pretranscode.mp4 proxy for each marked video, one at\n"
+                             "a time, using the resolution/encoder settings in the Pre-downscale\n"
+                             "window (Windows menu). For sources whose hardware decoder runs out\n"
+                             "of GPU memory at full resolution (e.g. 8K VR).", wrap=360)
             dpg.add_separator()
             self.txt("head", "Status")
             dpg.add_text("", tag="st_mode", color=self.pal["muted"])
@@ -3959,6 +4517,8 @@ class App:
     def tick(self):
         now = time.perf_counter()
         dt, self.last_tick = now - self.last_tick, now
+        self.tick_realtime()
+        self.tick_liveplay()
         if self.chap_done:
             self.chap_done = False
             self.refresh_chapters()
@@ -3980,6 +4540,10 @@ class App:
             if self._reload_after_process is not None:
                 path = self._reload_after_process
                 self._reload_after_process = None
+                if self.is_proxy and self.a.video == path:
+                    written = pretranscode.copy_funscripts_to_source(path)
+                    if written:
+                        dpg.set_value("bulk_text", txt + extra + f"\nalso copied for {os.path.basename(self.proxy_source)}")
                 if self.src is not None and self.a.video == path:
                     self.load_video(path)
         self._maybe_spawn_online_workers()
@@ -4008,6 +4572,17 @@ class App:
             self._refresh_iw3_install_widgets()
         elif self.iw3_install_running:
             self._refresh_iw3_install_widgets()
+        if self.pretranscode_done:
+            self.pretranscode_done = False
+            if self.pretranscode_cancel_batch:
+                self.status = "downscale cancelled"
+            elif self.pretranscode_error:
+                self.status = "downscale failed: " + self.pretranscode_error[:200]
+            else:
+                self.status = "downscale finished"
+            self._refresh_pretranscode_widgets()
+        elif self.pretranscode_running:
+            self._refresh_pretranscode_widgets()
         if self.refresh_dirs:
             for d in list(self.refresh_dirs):
                 self._refresh_folder_dir(d)
@@ -4090,6 +4665,8 @@ class App:
         while dpg.is_dearpygui_running():
             self.step()
             dpg.render_dearpygui_frame()
+        self.stop_realtime()
+        self.disconnect_liveplay()
         self.save_config(force=True)
         self.save_layout()
         self.alive = False

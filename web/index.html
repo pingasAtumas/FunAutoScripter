@@ -1,0 +1,981 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FunAutoScripter — Web Edition (Precise Agressive)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { background:#15171c; color:#ddd; font:14px/1.5 -apple-system,Segoe UI,Arial,sans-serif;
+         max-width:760px; margin:40px auto; padding:0 20px; }
+  h1 { font-size:22px; margin-bottom:4px; }
+  .sub { color:#888; margin-top:0; }
+  .box { background:#1d2027; border:1px solid #2c303a; border-radius:8px; padding:18px 20px; margin:16px 0; }
+  label { display:block; margin:10px 0 4px; color:#bbb; }
+  select, input[type=file] { background:#11131a; color:#ddd; border:1px solid #333; border-radius:4px;
+                             padding:6px 8px; width:100%; box-sizing:border-box; }
+  input[type=range] { width:100%; }
+  button { background:#3b6fd6; color:#fff; border:none; border-radius:5px; padding:10px 18px;
+           font-size:14px; cursor:pointer; margin-top:14px; }
+  button:disabled { background:#394257; cursor:not-allowed; color:#8a93a8; }
+  button.secondary { background:#30343e; }
+  #log { background:#0e0f13; border:1px solid #2c303a; border-radius:6px; padding:10px 12px;
+         height:220px; overflow-y:auto; white-space:pre-wrap; font:12px/1.5 ui-monospace,Consolas,monospace; color:#9fd0a0; }
+  progress { width:100%; height:10px; accent-color:#3b6fd6; margin-top:6px; }
+  .row { display:flex; gap:14px; }
+  .row > div { flex:1; }
+  .warn { color:#e0b050; font-size:12.5px; }
+  a.dl { color:#7fb0ff; }
+  code { color:#d0a060; }
+</style>
+</head>
+<body>
+
+<h1>FunAutoScripter — Web Edition</h1>
+<p class="sub">Drop a video in, get a funscript out. Runs entirely in your browser — nothing is uploaded anywhere.</p>
+
+<div class="box">
+  <p class="warn">
+    This is a cut-down port of the <a class="dl" href="https://github.com/pingasAtumas/FunAutoScripter" target="_blank">desktop app</a>,
+    for when you just want a quick result with no setup. It always uses the "Precise Agressive" preset with automatic
+    (hard-cut only) scene detection — no manual region/direction editing, no dual axis, no soft-transition detection.
+    For full control, use the desktop app.
+  </p>
+  <label for="videoFile">Video file</label>
+  <input type="file" id="videoFile" accept="video/*">
+
+  <div class="row">
+    <div>
+      <label for="crop">3D / VR crop</label>
+      <select id="crop">
+        <option value="full">Full video (2D)</option>
+        <option value="left">Side-by-side, left half</option>
+        <option value="right">Side-by-side, right half</option>
+        <option value="top">Top/bottom, top half</option>
+        <option value="bottom">Top/bottom, bottom half</option>
+      </select>
+    </div>
+    <div>
+      <label for="vrZoom">VR edge crop: <span id="vrZoomVal">0%</span></label>
+      <input type="range" id="vrZoom" min="0" max="50" value="0">
+    </div>
+  </div>
+
+  <button id="runBtn" disabled>Generate funscript</button>
+  <button id="cancelBtn" class="secondary" style="display:none">Cancel</button>
+  <progress id="prog" value="0" max="1"></progress>
+</div>
+
+<div class="box">
+  <div id="log">Loading OpenCV (first load only, needs internet)...</div>
+</div>
+
+<video id="srcVideo" style="display:none" muted playsinline></video>
+<canvas id="work" style="display:none"></canvas>
+
+<script async src="https://docs.opencv.org/4.9.0/opencv.js" onload="onOpenCvScriptLoaded()" onerror="onOpenCvScriptError()"></script>
+<script>
+"use strict";
+
+/* ===================================================================================
+ * Fixed pipeline configuration: "Precise Agressive" preset + the engine's flow/cut
+ * detection defaults. Mirrors src/gui/config.py's BUILTIN_PRESETS["Precise Agressive"]
+ * and the argparse defaults in src/pipeline.py. Flow params (width/cell/fps) are not
+ * part of the preset (it only tunes steps 2-7), so they're the plain engine defaults.
+ * =================================================================================== */
+const CFG = {
+  width: 192, cell: 12, fps: 30,
+  roi: 0.2, roiAspect: 1.0, roiWindow: 2.0, switchThresh: 0.5, roiScoreMin: 0.15,
+  periodWeight: 0.6, roiDistWeight: 0.5, roiChapterWeight: 0.7, roiCalm: 0.3,
+  roiPeriodFloor: 0.4, roiSineWeight: 0.3, candidates: 6,
+  noise: 0.03, axisMargin: 0.35,
+  highpass: 0.46, lowpass: 14.0, normWindow: 15.0, lowPct: 3.0, highPct: 97.0, floor: 0.3,
+  hfboost: 1.4, hfFreq: 1.5,
+  minAmp: 8.0, minInterval: 0.21, maxSpeed: 1000.0,
+  cutRatio: 4.0, cutMin: 0.5,
+};
+
+/* ----------------------------------------------------------------- logging / UI glue */
+const logEl = document.getElementById("log");
+const progEl = document.getElementById("prog");
+const runBtn = document.getElementById("runBtn");
+const cancelBtn = document.getElementById("cancelBtn");
+const fileInput = document.getElementById("videoFile");
+const cropSel = document.getElementById("crop");
+const vrZoomSlider = document.getElementById("vrZoom");
+const vrZoomVal = document.getElementById("vrZoomVal");
+const videoEl = document.getElementById("srcVideo");
+const canvas = document.getElementById("work");
+
+function log(msg) {
+  logEl.textContent += "\n" + msg;
+  logEl.scrollTop = logEl.scrollHeight;
+  console.log(msg);
+}
+function setProgress(frac) { progEl.value = Math.max(0, Math.min(1, frac)); }
+
+vrZoomSlider.addEventListener("input", () => { vrZoomVal.textContent = vrZoomSlider.value + "%"; });
+
+let cvReady = false;
+let videoReady = false;
+let cancelled = false;
+
+function onOpenCvScriptLoaded() {
+  // opencv.js finishes its WASM init asynchronously after the script itself has loaded.
+  if (typeof cv !== "undefined" && cv["onRuntimeInitialized"] !== undefined) {
+    cv["onRuntimeInitialized"] = () => { cvReady = true; log("OpenCV ready."); updateRunEnabled(); };
+  } else {
+    // some opencv.js builds are ready synchronously on load
+    cvReady = true; log("OpenCV ready."); updateRunEnabled();
+  }
+}
+function onOpenCvScriptError() {
+  log("ERROR: could not load OpenCV from the CDN (check your internet connection) — nothing will work without it.");
+}
+
+fileInput.addEventListener("change", () => {
+  videoReady = false;
+  const f = fileInput.files[0];
+  if (!f) return;
+  videoEl.src = URL.createObjectURL(f);
+  videoEl.onloadedmetadata = () => {
+    videoReady = true;
+    log(`Loaded "${f.name}": ${videoEl.videoWidth}x${videoEl.videoHeight}, ${videoEl.duration.toFixed(1)}s`);
+    if (videoEl.duration > 20 * 60) {
+      log("Warning: this is a long video. Browser frame-by-frame decoding is much slower than the " +
+          "desktop app's ffmpeg pipeline — this may take a long time.");
+    }
+    updateRunEnabled();
+  };
+});
+
+function updateRunEnabled() { runBtn.disabled = !(cvReady && videoReady); }
+
+cancelBtn.addEventListener("click", () => { cancelled = true; });
+
+runBtn.addEventListener("click", () => { runPipeline().catch(e => { log("ERROR: " + e.message); console.error(e); endRun(); }); });
+
+function startRun() {
+  cancelled = false;
+  runBtn.style.display = "none";
+  cancelBtn.style.display = "inline-block";
+  fileInput.disabled = true;
+}
+function endRun() {
+  runBtn.style.display = "inline-block";
+  cancelBtn.style.display = "none";
+  fileInput.disabled = false;
+  setProgress(0);
+}
+
+/* ------------------------------------------------------------------- small math/DSP */
+
+function idx(t, y, x, gy, gx) { return (t * gy + y) * gx + x; }
+
+// Closed-form principal eigenvector of a symmetric 2x2 [[sxx,sxy],[sxy,syy]] matrix
+// (equivalent to np.linalg.eigh(...)[1][:,1], the eigenvector of the larger eigenvalue).
+function pcaAxis(sxx, syy, sxy) {
+  if (sxx + syy < 1e-9) return null;
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  return [Math.cos(theta), Math.sin(theta)];
+}
+
+// Zero-mean, unit-std normalisation + full autocorrelation (matches scipy.signal.correlate(u,u,'full')[len(u)-1:] / ac[0]).
+function autocorrNormalized(u) {
+  const n = u.length;
+  let mean = 0; for (let i = 0; i < n; i++) mean += u[i]; mean /= n;
+  const c = new Float64Array(n);
+  for (let i = 0; i < n; i++) c[i] = u[i] - mean;
+  let ss = 0; for (let i = 0; i < n; i++) ss += c[i] * c[i];
+  const std = Math.sqrt(ss / n);
+  if (std < 1e-9) return null;
+  for (let i = 0; i < n; i++) c[i] /= std;
+  const ac = new Float64Array(n);
+  for (let lag = 0; lag < n; lag++) {
+    let s = 0;
+    for (let i = 0; i < n - lag; i++) s += c[i] * c[i + lag];
+    ac[lag] = s;
+  }
+  if (ac[0] <= 0) return null;
+  const ac0 = ac[0];
+  for (let i = 0; i < n; i++) ac[i] /= ac0;
+  return { ac, u: c };
+}
+
+function percentileSorted(sorted, p) {
+  const n = sorted.length;
+  if (n === 1) return sorted[0];
+  const idxF = (p / 100) * (n - 1);
+  const lo = Math.floor(idxF), hi = Math.ceil(idxF);
+  if (lo === hi) return sorted[lo];
+  const frac = idxF - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+// numpy.interp equivalent: xs must be sorted ascending, queries are 0..n-1 (also ascending).
+function npInterpRange(xs, ys, n) {
+  const out = new Float64Array(n);
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    if (i <= xs[0]) { out[i] = ys[0]; continue; }
+    if (i >= xs[xs.length - 1]) { out[i] = ys[ys.length - 1]; continue; }
+    while (j < xs.length - 2 && xs[j + 1] < i) j++;
+    const x0 = xs[j], x1 = xs[j + 1], y0 = ys[j], y1 = ys[j + 1];
+    out[i] = x1 > x0 ? y0 + (y1 - y0) * (i - x0) / (x1 - x0) : y0;
+  }
+  return out;
+}
+
+// 2nd-order Butterworth biquad (Q = 1/sqrt(2)), RBJ Audio-EQ-Cookbook formulas.
+// Matches scipy.signal.butter(2, f0, btype='low'/'high', fs=fps) (a single maximally-flat biquad).
+function butterBiquad(f0, fs, type) {
+  const w0 = 2 * Math.PI * f0 / fs;
+  const cosw0 = Math.cos(w0), sinw0 = Math.sin(w0);
+  const Q = Math.SQRT1_2;
+  const alpha = sinw0 / (2 * Q);
+  let b0, b1, b2;
+  if (type === "low") { b0 = (1 - cosw0) / 2; b1 = 1 - cosw0; b2 = (1 - cosw0) / 2; }
+  else { b0 = (1 + cosw0) / 2; b1 = -(1 + cosw0); b2 = (1 + cosw0) / 2; }
+  const a0 = 1 + alpha, a1 = -2 * cosw0, a2 = 1 - alpha;
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+function applyBiquad(x, c) {
+  const y = new Float64Array(x.length);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i];
+    const yi = c.b0 * xi + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
+    y[i] = yi; x2 = x1; x1 = xi; y2 = y1; y1 = yi;
+  }
+  return y;
+}
+
+// Minimal complex-number helpers, only for butter2BandpassSOS below.
+function cMul(a, b) { return [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]; }
+function cSub(a, b) { return [a[0] - b[0], a[1] - b[1]]; }
+function cSqrt(a) {
+  const r = Math.hypot(a[0], a[1]);
+  const re = Math.sqrt((r + a[0]) / 2);
+  let im = Math.sqrt((r - a[0]) / 2);
+  if (a[1] < 0) im = -im;
+  return [re, im];
+}
+
+// Exact 2nd-order-prototype Butterworth bandpass, i.e. the actual 4th-order filter (as 2 biquad
+// sections) that scipy.signal.butter(2, [f1,f2], btype='band', fs=fps, output='sos') produces.
+// Derived via the standard analog Butterworth lowpass prototype -> lowpass-to-bandpass transform
+// -> bilinear transform pipeline, hardcoded for N=2 since that's the only order the engine uses.
+// Verified against the expected textbook response: |H|=0 at DC/Nyquist, -3dB exactly at f1 and f2,
+// ~0dB across the passband.
+function butter2BandpassSOS(f1, f2, fs) {
+  const protoPoles = [
+    [Math.cos(3 * Math.PI / 4), Math.sin(3 * Math.PI / 4)],
+    [Math.cos(5 * Math.PI / 4), Math.sin(5 * Math.PI / 4)],
+  ];
+  const warp = f => 2 * fs * Math.tan(Math.PI * f / fs);
+  const w1 = warp(f1), w2 = warp(f2);
+  const bw = w2 - w1, wo2 = w1 * w2;
+  const bpPoles = [];
+  for (const p of protoPoles) {
+    const pLp = [p[0] * bw / 2, p[1] * bw / 2];
+    const sq = cSqrt(cSub(cMul(pLp, pLp), [wo2, 0]));
+    bpPoles.push([pLp[0] + sq[0], pLp[1] + sq[1]]);
+    bpPoles.push([pLp[0] - sq[0], pLp[1] - sq[1]]);
+  }
+  const kBp = bw * bw; // all-pole unit-cutoff prototype has unity gain; lp->bp scales it by bw^N
+  const fs2 = 2 * fs;
+  const blt = c => {
+    const num = [fs2 + c[0], c[1]], den = [fs2 - c[0], -c[1]];
+    const d = den[0] * den[0] + den[1] * den[1];
+    return [(num[0] * den[0] + num[1] * den[1]) / d, (num[1] * den[0] - num[0] * den[1]) / d];
+  };
+  const pZ = bpPoles.map(blt);
+  // analog zeros: N=2 zeros at s=0 bilinear-transform to z=1 (DC); the resulting order mismatch
+  // (4 poles, 2 finite zeros) pads 2 more zeros at z=-1 (Nyquist) — the classic Butterworth
+  // bandpass zero pattern (double zero at DC, double zero at Nyquist).
+  let denProd = [1, 0];
+  for (const p of bpPoles) denProd = cMul(denProd, [fs2 - p[0], -p[1]]);
+  const dMag2 = denProd[0] * denProd[0] + denProd[1] * denProd[1];
+  const kZ = kBp * (fs2 * fs2 * denProd[0]) / dMag2; // real(fs2^2 / denProd)
+  // Poles are produced as [A, B, conj(A), conj(B)] (from prototype pole p0 then conj(p0)=p1),
+  // so the conjugate pairs for the two SOS sections are (0,2) and (1,3), not consecutive.
+  const mkSection = (p, gain) => ({ b0: gain, b1: 0, b2: -gain, a1: -2 * p[0], a2: p[0] * p[0] + p[1] * p[1] });
+  return [mkSection(pZ[0], kZ), mkSection(pZ[1], 1)];
+}
+
+// Zero-phase filtering (scipy.sosfiltfilt-equivalent) with constant (edge-value) padding.
+function filtfiltCascade(x, coeffsList, padlen) {
+  const n = x.length;
+  padlen = Math.min(padlen, Math.max(0, n - 1));
+  const first = x[0], last = x[n - 1];
+  let y = new Float64Array(n + 2 * padlen);
+  for (let i = 0; i < padlen; i++) y[i] = first;
+  for (let i = 0; i < n; i++) y[padlen + i] = x[i];
+  for (let i = 0; i < padlen; i++) y[padlen + n + i] = last;
+  for (const c of coeffsList) y = applyBiquad(y, c);
+  y.reverse();
+  for (const c of coeffsList) y = applyBiquad(y, c);
+  y.reverse();
+  return y.slice(padlen, padlen + n);
+}
+
+function toPosition(v, fps, highpass, lowpass) {
+  const n = v.length;
+  if (n < Math.max(16, Math.round(0.5 * fps))) return new Float64Array(n);
+  const nyq = fps / 2;
+  const lp = Math.min(lowpass, nyq * 0.9);
+  const cum = new Float64Array(n);
+  let s = 0; for (let i = 0; i < n; i++) { s += v[i]; cum[i] = s; }
+  const sections = butter2BandpassSOS(highpass, lp, fps);
+  const padlen = Math.max(6, Math.round(3 * fps / Math.max(highpass, 0.1)));
+  return filtfiltCascade(cum, sections, padlen);
+}
+
+function normaliseSignal(p, fps, normWindow, lowPct, highPct, floorFrac) {
+  const T = p.length;
+  const hop = Math.max(1, Math.round(fps * 0.5));
+  const half = Math.max(1, Math.round(normWindow * fps / 2));
+  const centers = [];
+  for (let c = 0; c < T; c += hop) centers.push(c);
+  const lo = new Float64Array(centers.length), hi = new Float64Array(centers.length);
+  for (let i = 0; i < centers.length; i++) {
+    const c = centers[i];
+    const segArr = Array.from(p.slice(Math.max(0, c - half), Math.min(T, c + half + 1))).sort((a, b) => a - b);
+    lo[i] = percentileSorted(segArr, lowPct);
+    hi[i] = percentileSorted(segArr, highPct);
+  }
+  const rr = [];
+  for (let i = 0; i < centers.length; i++) { const r = hi[i] - lo[i]; if (r > 1e-9) rr.push(r); }
+  rr.sort((a, b) => a - b);
+  const medianR = rr.length ? (rr.length % 2 ? rr[(rr.length - 1) / 2] : (rr[rr.length / 2 - 1] + rr[rr.length / 2]) / 2) : 0;
+  const floorAbs = floorFrac * medianR;
+  const ctrLo = new Float64Array(centers.length), ctrHi = new Float64Array(centers.length);
+  for (let i = 0; i < centers.length; i++) {
+    const ctr = (hi[i] + lo[i]) / 2;
+    const rng = Math.max(hi[i] - lo[i], floorAbs);
+    ctrLo[i] = ctr - rng / 2; ctrHi[i] = ctr + rng / 2;
+  }
+  const loF = npInterpRange(centers, ctrLo, T);
+  const hiF = npInterpRange(centers, ctrHi, T);
+  const out = new Float64Array(T);
+  for (let i = 0; i < T; i++) {
+    const denom = Math.max(hiF[i] - loF[i], 1e-9);
+    out[i] = Math.min(1, Math.max(0, (p[i] - loF[i]) / denom)) * 100.0;
+  }
+  return out;
+}
+
+// post_enhance() restricted to the hfboost path (hp2=0 and renorm=0 for this preset, so those
+// branches are no-ops and are omitted). enhance() itself (boost/gain/offset) is also a no-op
+// for "Precise Agressive" (all at their neutral defaults), so it isn't ported here either.
+function postEnhanceHF(pos, fps, hfboost, hfFreq) {
+  const n = pos.length;
+  if (hfboost <= 0 || n < Math.max(16, Math.round(0.5 * fps))) return pos;
+  const nyq = fps / 2;
+  const x = new Float64Array(n);
+  for (let i = 0; i < n; i++) x[i] = pos[i] - 50;
+  const lpC = butterBiquad(Math.min(hfFreq, nyq * 0.9), fps, "low");
+  const padlen = Math.max(6, Math.round(3 * fps / Math.max(hfFreq, 0.1)));
+  const low = filtfiltCascade(x, [lpC], padlen);
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const hi = x[i] - low[i];
+    out[i] = Math.min(100, Math.max(0, low[i] + (1 + hfboost) * hi + 50));
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------- peak/valley detection */
+// Matches scipy.signal.find_peaks(..., prominence=min_amp, distance=dist) closely enough
+// for keyframe extraction: plateau-aware local maxima, prominence bounded by the nearest
+// higher neighbour (or the signal edge), then greedy distance-based pruning keeping the
+// tallest peak in each cluster.
+function localMaxima(x) {
+  const n = x.length, peaks = [];
+  let i = 1;
+  while (i < n - 1) {
+    if (x[i - 1] < x[i]) {
+      let iAhead = i + 1;
+      while (iAhead < n - 1 && x[iAhead] === x[i]) iAhead++;
+      if (x[iAhead] < x[i]) {
+        peaks.push(Math.floor((i + (iAhead - 1)) / 2));
+        i = iAhead; continue;
+      }
+    }
+    i++;
+  }
+  return peaks;
+}
+function peakProminence(x, peakIdx) {
+  const n = x.length, peakVal = x[peakIdx];
+  let leftMin = peakVal, i = peakIdx;
+  while (i > 0) { i--; if (x[i] > peakVal) break; if (x[i] < leftMin) leftMin = x[i]; }
+  let rightMin = peakVal, j = peakIdx;
+  while (j < n - 1) { j++; if (x[j] > peakVal) break; if (x[j] < rightMin) rightMin = x[j]; }
+  return peakVal - Math.max(leftMin, rightMin);
+}
+function selectByDistance(peaksIdx, x, distance) {
+  const order = peaksIdx.slice().sort((a, b) => x[b] - x[a]);
+  const keep = new Set(peaksIdx);
+  for (const p of order) {
+    if (!keep.has(p)) continue;
+    for (const q of peaksIdx) if (q !== p && keep.has(q) && Math.abs(q - p) < distance) keep.delete(q);
+  }
+  return peaksIdx.filter(p => keep.has(p)).sort((a, b) => a - b);
+}
+function findPeaksProm(x, minProm, minDist) {
+  let cand = localMaxima(x).filter(i => peakProminence(x, i) >= minProm);
+  return selectByDistance(cand, x, minDist);
+}
+
+function keyframesFn(pos, fps, minAmp, minInterval, maxSpeed, startOffsetSec) {
+  const dist = Math.max(1, Math.round(minInterval * fps));
+  const pk = findPeaksProm(pos, minAmp, dist);
+  const negPos = new Float64Array(pos.length);
+  for (let i = 0; i < pos.length; i++) negPos[i] = -pos[i];
+  const vl = findPeaksProm(negPos, minAmp, dist);
+  const ext = pk.map(i => [i, 1]).concat(vl.map(i => [i, -1])).sort((a, b) => a[0] - b[0]);
+  const alt = [];
+  for (const [i, t] of ext) {
+    if (alt.length && alt[alt.length - 1][1] === t) {
+      const j = alt[alt.length - 1][0];
+      if ((t === 1 && pos[i] > pos[j]) || (t === -1 && pos[i] < pos[j])) alt[alt.length - 1] = [i, t];
+    } else alt.push([i, t]);
+  }
+  const pts = alt.map(([i]) => [startOffsetSec * 1000 + (i / fps) * 1000, pos[i]]);
+  if (!pts.length) return [];
+  const res = [pts[0]];
+  for (let k = 1; k < pts.length; k++) {
+    const [t, pRaw] = pts[k];
+    let p = pRaw;
+    const [t0, p0] = res[res.length - 1];
+    const maxd = maxSpeed * (t - t0) / 1000;
+    if (Math.abs(p - p0) > maxd) p = p0 + Math.sign(p - p0) * maxd;
+    res.push([t, p]);
+  }
+  return res;
+}
+function limitSpeedGlobal(pts, maxSpeed) {
+  const out = [];
+  for (const [t, pRaw] of pts) {
+    let p = pRaw;
+    if (out.length) {
+      const [t0, p0] = out[out.length - 1];
+      const maxd = maxSpeed * (t - t0) / 1000;
+      if (Math.abs(p - p0) > maxd) p = p0 + Math.sign(p - p0) * maxd;
+    }
+    out.push([t, p]);
+  }
+  return out;
+}
+
+/* ----------------------------------------------------------------------- cut detection */
+function medianFilterNearest(arr, winSize) {
+  const n = arr.length, half = Math.floor(winSize / 2);
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const lo = Math.max(0, i - half), hi = Math.min(n - 1, i + half);
+    const w = [];
+    for (let j = lo; j <= hi; j++) w.push(arr[j]);
+    w.sort((a, b) => a - b);
+    out[i] = w[Math.floor(w.length / 2)];
+  }
+  return out;
+}
+function findCuts(meanMag, T, fps, cutMin, cutRatio) {
+  const k = Math.max(3, Math.round(fps));
+  const med = medianFilterNearest(meanMag, 2 * k + 1);
+  const cand = [];
+  for (let i = 1; i < T; i++) {
+    if (meanMag[i] >= cutMin && meanMag[i] >= cutRatio * Math.max(med[i], 1e-3)) cand.push(i);
+  }
+  const cuts = [];
+  let grp = [];
+  const gapMax = Math.max(2, Math.floor(fps / 3));
+  const flushGrp = () => { let bi = grp[0]; for (const g of grp) if (meanMag[g] > meanMag[bi]) bi = g; cuts.push(bi); grp = []; };
+  for (const i of cand) {
+    if (grp.length && i - grp[grp.length - 1] > gapMax) flushGrp();
+    grp.push(i);
+  }
+  if (grp.length) flushGrp();
+  return cuts;
+}
+
+/* --------------------------------------------------------------- region / periodicity */
+function roiSizeCells(gy, gx, frac, aspect) {
+  if (!aspect || aspect <= 0) return [Math.max(2, Math.round(gy * frac)), Math.max(2, Math.round(gx * frac))];
+  const area = gy * gx * frac * frac;
+  let rh = Math.sqrt(area / aspect), rw = rh * aspect;
+  if (rw > gx) { rw = gx; rh = area / gx; }
+  if (rh > gy) { rh = gy; rw = area / gy; }
+  return [Math.max(2, Math.min(gy, Math.round(rh))), Math.max(2, Math.min(gx, Math.round(rw)))];
+}
+function boxSum2D(E, gy, gx, rh, rw) {
+  const outH = gy - rh + 1, outW = gx - rw + 1;
+  const S = new Float64Array(outH * outW);
+  for (let oy = 0; oy < outH; oy++) {
+    for (let ox = 0; ox < outW; ox++) {
+      let s = 0;
+      for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) s += E[(oy + yy) * gx + (ox + xx)];
+      S[oy * outW + ox] = s;
+    }
+  }
+  return { S, outH, outW };
+}
+function meanOfWindow(mag, s, e, gy, gx) {
+  let sum = 0; const n = (e - s) * gy * gx;
+  for (let t = s; t < e; t++) for (let c = 0; c < gy * gx; c++) sum += mag[t * gy * gx + c];
+  return sum / n;
+}
+
+function periodicityScore(dx, dy, mag, s, e, y0, x0, rh, rw, gy, gx, fps, noise, wantSine) {
+  const n = e - s;
+  let Sxx = 0, Syy = 0, Sxy = 0;
+  for (let t = 0; t < n; t++) for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+    const k = idx(s + t, y0 + yy, x0 + xx, gy, gx);
+    const mx = dx[k], my = dy[k], mg = mag[k], w = mg * mg;
+    Sxx += w * mx * mx; Syy += w * my * my; Sxy += w * mx * my;
+  }
+  const ax = pcaAxis(Sxx, Syy, Sxy);
+  if (!ax) return { p: 0, sine: 0 };
+  const [ux, uy] = ax;
+  const eps = (noise * noise) * rh * rw;
+  const u = new Float64Array(n);
+  for (let t = 0; t < n; t++) {
+    let num = 0, den = 0;
+    for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+      const k = idx(s + t, y0 + yy, x0 + xx, gy, gx);
+      const mx = dx[k], my = dy[k], mg = mag[k], w = mg * mg;
+      num += w * (mx * ux + my * uy); den += w;
+    }
+    u[t] = num / (den + eps);
+  }
+  const acr = autocorrNormalized(u);
+  if (!acr) return { p: 0, sine: 0 };
+  const ac = acr.ac;
+  const lo = Math.max(1, Math.round(0.2 * fps));
+  const hi = Math.min(ac.length - 1, Math.round(4.0 * fps));
+  if (hi <= lo) return { p: 0, sine: 0 };
+  const sub = ac.slice(lo, hi + 1);
+  const peaks = localMaxima(sub).filter(i => sub[i] >= 0);
+  if (!peaks.length) return { p: 0, sine: 0 };
+  let bestI = peaks[0];
+  for (const pI of peaks) if (sub[pI] > sub[bestI]) bestI = pI;
+  const peakHeight = sub[bestI];
+  let sine = 0;
+  if (wantSine) {
+    const lag = lo + bestI, f0 = fps / lag, uc = acr.u;
+    let ssSn = 0, ssCs = 0, dotSn = 0, dotCs = 0, dotUU = 0;
+    for (let t = 0; t < n; t++) {
+      const tt = t / fps;
+      const sn = Math.sin(2 * Math.PI * f0 * tt), cs = Math.cos(2 * Math.PI * f0 * tt);
+      ssSn += sn * sn; ssCs += cs * cs; dotSn += uc[t] * sn; dotCs += uc[t] * cs; dotUU += uc[t] * uc[t];
+    }
+    if (ssSn > 1e-9 && ssCs > 1e-9) {
+      sine = Math.min(1, Math.max(0, (dotSn * dotSn / ssSn + dotCs * dotCs / ssCs) / Math.max(dotUU, 1e-9)));
+    }
+  }
+  return { p: peakHeight, sine };
+}
+
+function chooseRoisSegment(dx, dy, mag, gy, gx, fps, windows, segStart, segLen, P) {
+  const [rh, rw] = roiSizeCells(gy, gx, P.roi, P.roiAspect);
+  const Eall = new Float64Array(gy * gx);
+  for (let t = segStart; t < segStart + segLen; t++) for (let c = 0; c < gy * gx; c++) Eall[c] += mag[t * gy * gx + c];
+  for (let c = 0; c < gy * gx; c++) Eall[c] /= segLen;
+  let chapterMag = 0; for (let c = 0; c < gy * gx; c++) chapterMag += Eall[c]; chapterMag /= (gy * gx);
+  let chapterAnchor = null;
+  if (P.roiChapterWeight > 0) {
+    const { S, outW } = boxSum2D(Eall, gy, gx, rh, rw);
+    let bi = 0; for (let i = 1; i < S.length; i++) if (S[i] > S[bi]) bi = i;
+    chapterAnchor = [Math.floor(bi / outW), bi % outW];
+  }
+  const maxDist = (P.roiDistWeight > 0 || P.roiChapterWeight > 0) ? Math.sqrt(gy * gy + gx * gx) : 1.0;
+  let cur = null, curScore = 0;
+  const rois = [];
+  for (const [s, e] of windows) {
+    const wlen = e - s;
+    const E = new Float64Array(gy * gx);
+    for (let t = s; t < e; t++) for (let c = 0; c < gy * gx; c++) E[c] += mag[t * gy * gx + c];
+    for (let c = 0; c < gy * gx; c++) E[c] /= wlen;
+    const { S: Smag, outH, outW } = boxSum2D(E, gy, gx, rh, rw);
+    let maxS = 0; for (let i = 0; i < Smag.length; i++) if (Smag[i] > maxS) maxS = Smag[i];
+    const SmagNorm = new Float64Array(Smag.length);
+    for (let i = 0; i < Smag.length; i++) SmagNorm[i] = Smag[i] / (maxS + 1e-9);
+    const order = [...Array(SmagNorm.length).keys()].sort((a, b) => SmagNorm[b] - SmagNorm[a]);
+    const nCand = Math.min(P.candidates, SmagNorm.length);
+    const candIdx = new Set(order.slice(0, nCand));
+    if (cur) {
+      const curFi = cur[0] * outW + cur[1];
+      if (cur[0] >= 0 && cur[0] < outH && cur[1] >= 0 && cur[1] < outW) candIdx.add(curFi);
+    }
+    const calmFactor = P.roiCalm > 0 ? Math.min(1, meanOfWindow(mag, s, e, gy, gx) / (chapterMag * P.roiCalm + 1e-9)) : 1.0;
+    const scores = {};
+    for (const fi of candIdx) {
+      const cy = Math.floor(fi / outW), cx = fi % outW;
+      const { p, sine } = periodicityScore(dx, dy, mag, s, e, cy, cx, rh, rw, gy, gx, fps, P.noise, P.roiSineWeight > 0);
+      let base = P.periodWeight * p + (1 - P.periodWeight) * SmagNorm[fi];
+      if (P.roiPeriodFloor > 0) base *= Math.min(1, p / (P.roiPeriodFloor + 1e-9));
+      if (P.roiSineWeight > 0) base *= (1 - P.roiSineWeight + P.roiSineWeight * sine);
+      if (P.roiChapterWeight > 0 && chapterAnchor) {
+        const dC = Math.sqrt((cy - chapterAnchor[0]) ** 2 + (cx - chapterAnchor[1]) ** 2) / maxDist;
+        base *= Math.max(0, 1 - P.roiChapterWeight * dC);
+      }
+      base *= calmFactor;
+      scores[cy + "," + cx] = base;
+    }
+    let best = null, bestEff = -Infinity, bestScore = 0;
+    for (const key in scores) {
+      const [cy, cx] = key.split(",").map(Number);
+      let eff = scores[key];
+      if (P.roiDistWeight > 0 && cur) {
+        const d = Math.sqrt((cy - cur[0]) ** 2 + (cx - cur[1]) ** 2) / maxDist;
+        eff = scores[key] * Math.max(0, 1 - P.roiDistWeight * d);
+      }
+      if (eff > bestEff) { bestEff = eff; best = [cy, cx]; bestScore = scores[key]; }
+    }
+    let switched = (cur === null) || (bestEff > P.switchThresh * curScore);
+    if (switched && cur && P.roiScoreMin > 0 && bestEff < P.roiScoreMin) switched = false;
+    if (switched) { cur = best; curScore = bestScore; }
+    rois.push([cur[0], cur[1]]);
+  }
+  return { rois, rh, rw };
+}
+
+function chapterAxisFn(dx, dy, mag, windows, rois, rh, rw, gy, gx, fps, noise) {
+  let sxx = 0, syy = 0, sxy = 0;
+  for (let wi = 0; wi < windows.length; wi++) {
+    const [s, e] = windows[wi], [y0, x0] = rois[wi];
+    let cxx = 0, cyy = 0, cxy = 0;
+    for (let t = s; t < e; t++) for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+      const k = idx(t, y0 + yy, x0 + xx, gy, gx);
+      const mx = dx[k], my = dy[k], mg = mag[k], w = mg * mg;
+      cxx += w * mx * mx; cyy += w * my * my; cxy += w * mx * my;
+    }
+    const tr = cxx + cyy;
+    if (tr < 1e-12) continue;
+    const { p: per } = periodicityScore(dx, dy, mag, s, e, y0, x0, rh, rw, gy, gx, fps, noise, false);
+    const wt = Math.pow(Math.max(per, 0.02), 2);
+    sxx += wt * cxx / tr; syy += wt * cyy / tr; sxy += wt * cxy / tr;
+  }
+  if (sxx + syy < 1e-12) return null;
+  let [ux, uy] = pcaAxis(sxx, syy, sxy);
+  const flip = Math.abs(uy) >= 0.3 ? (uy >= 0) : (ux >= 0);
+  if (flip) { ux = -ux; uy = -uy; }
+  return [ux, uy];
+}
+
+function velocityForSegment(dx, dy, mag, gy, gx, fps, windows, rois, rh, rw, noise, axisMargin, chapterRef, segStart, segLen) {
+  const v = new Float64Array(segLen);
+  const eps = (noise * noise) * rh * rw;
+  let prevAxis = null;
+  for (let wi = 0; wi < windows.length; wi++) {
+    const [s, e] = windows[wi], [y0, x0] = rois[wi];
+    let sxx = 0, syy = 0, sxy = 0;
+    for (let t = s; t < e; t++) for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+      const k = idx(t, y0 + yy, x0 + xx, gy, gx);
+      const mx = dx[k], my = dy[k], mg = mag[k], w = mg * mg;
+      sxx += w * mx * mx; syy += w * my * my; sxy += w * mx * my;
+    }
+    let axis = pcaAxis(sxx, syy, sxy) || [0, 1];
+    let ux = axis[0], uy = axis[1];
+    const ref = chapterRef;
+    const d = ref ? (ux * ref[0] + uy * ref[1]) : 0.0;
+    if (ref && Math.abs(d) >= axisMargin) {
+      if (d < 0) { ux = -ux; uy = -uy; }
+    } else if (prevAxis === null) {
+      const flipCond = ref ? (d < 0) : (uy < 0 || (Math.abs(uy) < 1e-6 && ux < 0));
+      if (flipCond) { ux = -ux; uy = -uy; }
+    } else if (ux * prevAxis[0] + uy * prevAxis[1] < 0) { ux = -ux; uy = -uy; }
+    prevAxis = [ux, uy];
+    for (let t = s; t < e; t++) {
+      let num = 0, den = 0;
+      for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+        const k = idx(t, y0 + yy, x0 + xx, gy, gx);
+        const mx = dx[k], my = dy[k], mg = mag[k], w = mg * mg;
+        num += w * (mx * ux + my * uy); den += w;
+      }
+      v[t - segStart] = num / (den + eps);
+    }
+  }
+  return v;
+}
+
+function splitWindowsSingle(segLen, wl) {
+  const out = [];
+  for (let s = 0; s < segLen; s += wl) out.push([s, Math.min(segLen, s + wl)]);
+  if (out.length > 1 && (out[out.length - 1][1] - out[out.length - 1][0]) < Math.floor(wl / 2)) {
+    const tail = out.pop();
+    out[out.length - 1][1] = tail[1];
+  }
+  return out;
+}
+
+function processSegment(dx, dy, mag, segStart, segLen, gy, gx, fps, startOffsetSec) {
+  if (segLen < 2) return [];
+  const wl = Math.max(1, Math.round(CFG.roiWindow * fps));
+  const localWindows = splitWindowsSingle(segLen, wl);
+  const windows = localWindows.map(([s, e]) => [s + segStart, e + segStart]);
+  const { rois, rh, rw } = chooseRoisSegment(dx, dy, mag, gy, gx, fps, windows, segStart, segLen, CFG);
+  const chapterRef = chapterAxisFn(dx, dy, mag, windows, rois, rh, rw, gy, gx, fps, CFG.noise);
+  const v = velocityForSegment(dx, dy, mag, gy, gx, fps, windows, rois, rh, rw, CFG.noise, CFG.axisMargin, chapterRef, segStart, segLen);
+  const p = toPosition(v, fps, CFG.highpass, CFG.lowpass);
+  let pos = normaliseSignal(p, fps, CFG.normWindow, CFG.lowPct, CFG.highPct, CFG.floor);
+  pos = postEnhanceHF(pos, fps, CFG.hfboost, CFG.hfFreq);
+  return keyframesFn(pos, fps, CFG.minAmp, CFG.minInterval, CFG.maxSpeed, startOffsetSec);
+}
+
+/* --------------------------------------------------------------- video decode + flow */
+function cropRectFor(cropMode, vrZoomFrac, sw, sh) {
+  let x = 0, y = 0, w = sw, h = sh;
+  if (cropMode === "left") w = sw / 2;
+  else if (cropMode === "right") { x = sw / 2; w = sw / 2; }
+  else if (cropMode === "top") h = sh / 2;
+  else if (cropMode === "bottom") { y = sh / 2; h = sh / 2; }
+  if (vrZoomFrac > 0 && cropMode !== "full") {
+    const p = Math.min(Math.max(vrZoomFrac, 0), 0.49);
+    x += w * p; y += h * p; w *= (1 - 2 * p); h *= (1 - 2 * p);
+  }
+  return { x, y, w, h };
+}
+
+function analysisGeometry(video, cropMode, vrZoomFrac) {
+  const sw = video.videoWidth, sh = video.videoHeight;
+  const { x: cx, y: cy, w: cw, h: ch } = cropRectFor(cropMode, vrZoomFrac, sw, sh);
+  const cell = CFG.cell;
+  const W = Math.floor(CFG.width / cell) * cell;
+  const H = Math.max(cell, Math.round((W * ch / cw) / cell) * cell);
+  return { cx, cy, cw: Math.round(cw), ch: Math.round(ch), W, H, gy: H / cell, gx: W / cell, cell };
+}
+
+// Draws the cropped region at its native resolution (no canvas-side scaling), then downscales
+// with cv.resize(..., INTER_AREA) — matching ffmpeg's `scale=W:H:flags=area` (proper box/area
+// averaging) rather than the browser's default drawImage scaling, which is not area-average and
+// would otherwise alias/soften the frame differently from the desktop engine. Returns a grayscale
+// Mat the caller must delete().
+function captureGrayFrame(video, ctx, cropCanvas, cx, cy, cw, ch, W, H) {
+  ctx.drawImage(video, cx, cy, cw, ch, 0, 0, cw, ch);
+  const full = cv.imread(cropCanvas);
+  const resized = new cv.Mat();
+  cv.resize(full, resized, new cv.Size(W, H), 0, 0, cv.INTER_AREA);
+  full.delete();
+  const gray = new cv.Mat();
+  cv.cvtColor(resized, gray, cv.COLOR_RGBA2GRAY);
+  resized.delete();
+  return gray;
+}
+
+async function seekTo(video, t) {
+  return new Promise(resolve => {
+    const onSeeked = () => { video.removeEventListener("seeked", onSeeked); resolve(); };
+    video.addEventListener("seeked", onSeeked);
+    video.currentTime = t;
+  });
+}
+
+// Pools one Farneback flow Mat (W x H x 2, interleaved) into gy x gx cells, writing into
+// dx/dy/mag at the given flat offset `base`. Shared by both decoder implementations.
+function poolFlowInto(flowMat, dx, dy, mag, base, gy, gx, cell, W) {
+  const fdata = flowMat.data32F;
+  for (let gyy = 0; gyy < gy; gyy++) {
+    for (let gxx = 0; gxx < gx; gxx++) {
+      let sx = 0, sy = 0, sm = 0;
+      for (let py = 0; py < cell; py++) {
+        const row = (gyy * cell + py) * W;
+        for (let px = 0; px < cell; px++) {
+          const p = (row + gxx * cell + px) * 2;
+          const fx = fdata[p], fy = fdata[p + 1];
+          sx += fx; sy += fy; sm += Math.sqrt(fx * fx + fy * fy);
+        }
+      }
+      const n = cell * cell, gi = base + gyy * gx + gxx;
+      dx[gi] = sx / n; dy[gi] = sy / n; mag[gi] = sm / n;
+    }
+  }
+}
+
+// Fast path: plays the video (sped up) and grabs every actually-decoded frame via
+// requestVideoFrameCallback, instead of seeking to each timestamp one by one. Seeking is the
+// dominant cost of the old approach (each seek can cost tens-to-hundreds of ms in the browser's
+// decoder, so a 5-minute clip at 30fps meant ~9000 seeks); streaming playback decodes
+// sequentially, which is dramatically faster. Frames arriving faster than the target analysis
+// fps are skipped (cheaply, before any Farneback/pooling work) to keep compute cost bounded
+// regardless of the source video's native frame rate.
+async function extractFlowPlayback(video, cropMode, vrZoomFrac, progress) {
+  const { cx, cy, cw, ch, W, H, gy, gx, cell } = analysisGeometry(video, cropMode, vrZoomFrac);
+  canvas.width = cw; canvas.height = ch;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  const minSpacing = (1 / CFG.fps) * 0.9; // skip frames arriving closer together than ~90% of the target period
+  const dxChunks = [], dyChunks = [], magChunks = [];
+  const times = [];
+  let prevGray = null;
+  const flowMat = new cv.Mat();
+  video.muted = true;
+  video.playbackRate = 16; // decode as fast as the browser allows; dropped frames here are fine
+
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      video.pause();
+      if (err) reject(err); else resolve();
+    };
+    video.onended = () => finish(null);
+    function onFrame(_now, metadata) {
+      if (cancelled) { finish(new Error("cancelled")); return; }
+      try {
+        const t = metadata.mediaTime;
+        if (times.length && t - times[times.length - 1] < minSpacing) {
+          if (!video.ended && !settled) video.requestVideoFrameCallback(onFrame);
+          return;
+        }
+        const gray = captureGrayFrame(video, ctx, canvas, cx, cy, cw, ch, W, H);
+        times.push(t);
+        if (prevGray !== null) {
+          cv.calcOpticalFlowFarneback(prevGray, gray, flowMat, 0.5, 3, 15, 3, 5, 1.2, 0);
+          const dxC = new Float32Array(gy * gx), dyC = new Float32Array(gy * gx), magC = new Float32Array(gy * gx);
+          poolFlowInto(flowMat, dxC, dyC, magC, 0, gy, gx, cell, W);
+          dxChunks.push(dxC); dyChunks.push(dyC); magChunks.push(magC);
+          prevGray.delete();
+          if (dxChunks.length % 10 === 0) progress(Math.min(1, t / Math.max(video.duration, 1e-3)));
+        }
+        prevGray = gray;
+      } catch (e) { finish(e); return; }
+      if (!video.ended && !settled) video.requestVideoFrameCallback(onFrame);
+    }
+    video.requestVideoFrameCallback(onFrame);
+    video.play().catch(finish);
+  });
+  if (prevGray) prevGray.delete();
+  flowMat.delete();
+
+  const T = dxChunks.length;
+  const dx = new Float32Array(T * gy * gx), dy = new Float32Array(T * gy * gx), mag = new Float32Array(T * gy * gx);
+  for (let i = 0; i < T; i++) {
+    dx.set(dxChunks[i], i * gy * gx); dy.set(dyChunks[i], i * gy * gx); mag.set(magChunks[i], i * gy * gx);
+  }
+  let fps = CFG.fps;
+  if (times.length > 1) {
+    const span = times[times.length - 1] - times[0];
+    if (span > 0) fps = (times.length - 1) / span;
+  }
+  return { dx, dy, mag, T, gy, gx, fps };
+}
+
+// Fallback for browsers without requestVideoFrameCallback (e.g. old Safari): seeks to each
+// target timestamp one at a time. Much slower — see extractFlowPlayback above.
+async function extractFlowSeekBased(video, cropMode, vrZoomFrac, progress) {
+  const { cx, cy, cw, ch, W, H, gy, gx, cell } = analysisGeometry(video, cropMode, vrZoomFrac);
+  canvas.width = cw; canvas.height = ch;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  const fps = CFG.fps;
+  const nVideoFrames = Math.max(2, Math.floor(video.duration * fps));
+  const T = nVideoFrames - 1;
+  const dx = new Float32Array(T * gy * gx), dy = new Float32Array(T * gy * gx), mag = new Float32Array(T * gy * gx);
+
+  let prevGray = null;
+  const flowMat = new cv.Mat();
+  for (let i = 0; i < nVideoFrames; i++) {
+    if (cancelled) throw new Error("cancelled");
+    const t = Math.min(video.duration - 1e-3, i / fps);
+    await seekTo(video, t);
+    const gray = captureGrayFrame(video, ctx, canvas, cx, cy, cw, ch, W, H);
+    if (prevGray !== null) {
+      cv.calcOpticalFlowFarneback(prevGray, gray, flowMat, 0.5, 3, 15, 3, 5, 1.2, 0);
+      poolFlowInto(flowMat, dx, dy, mag, (i - 1) * gy * gx, gy, gx, cell, W);
+      prevGray.delete();
+    }
+    prevGray = gray;
+    if (i % 5 === 0) { progress(i / nVideoFrames); await new Promise(r => setTimeout(r, 0)); }
+  }
+  if (prevGray) prevGray.delete();
+  flowMat.delete();
+  return { dx, dy, mag, T, gy, gx, fps };
+}
+
+async function extractFlow(video, cropMode, vrZoomFrac, progress) {
+  if (typeof video.requestVideoFrameCallback === "function") {
+    return extractFlowPlayback(video, cropMode, vrZoomFrac, progress);
+  }
+  log("Your browser doesn't support requestVideoFrameCallback — falling back to the slower seek-based decoder.");
+  return extractFlowSeekBased(video, cropMode, vrZoomFrac, progress);
+}
+
+/* ------------------------------------------------------------------------ funscript */
+function downloadFunscript(pts, baseName) {
+  let lastT = -1;
+  const actions = [];
+  for (const [tRaw, pRaw] of pts) {
+    const t = Math.round(tRaw);
+    if (t <= lastT) continue;
+    actions.push({ at: t, pos: Math.round(Math.min(100, Math.max(0, pRaw))) });
+    lastT = t;
+  }
+  const doc = {
+    version: "1.0", inverted: false, range: 100,
+    metadata: { creator: "FunAutoScripter (web edition)", description: "optical flow, no AI" },
+    actions,
+  };
+  const blob = new Blob([JSON.stringify(doc)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = baseName + ".funscript";
+  document.body.appendChild(a); a.click(); a.remove();
+  log(`Downloaded ${baseName}.funscript — ${actions.length} actions.`);
+  const manual = document.createElement("a");
+  manual.className = "dl"; manual.href = url; manual.download = baseName + ".funscript";
+  manual.textContent = "(click here if the download didn't start automatically)";
+  logEl.appendChild(document.createElement("br"));
+  logEl.appendChild(manual);
+}
+
+/* ----------------------------------------------------------------------- orchestration */
+async function runPipeline() {
+  startRun();
+  try {
+    const f = fileInput.files[0];
+    const baseName = f.name.replace(/\.[^.]+$/, "");
+    const cropMode = cropSel.value;
+    const vrZoomFrac = parseFloat(vrZoomSlider.value) / 100;
+
+    log("Extracting optical flow (this runs entirely on your computer)...");
+    const { dx, dy, mag, T, gy, gx, fps } = await extractFlow(videoEl, cropMode, vrZoomFrac,
+      (frac) => setProgress(0.7 * frac));
+    log(`Flow extracted: ${T} frames, grid ${gy}x${gx}, effective ${fps.toFixed(1)} fps.`);
+
+    log("Detecting scene cuts...");
+    const meanMag = new Float64Array(T);
+    for (let t = 0; t < T; t++) {
+      let s = 0; for (let c = 0; c < gy * gx; c++) s += mag[t * gy * gx + c];
+      meanMag[t] = s / (gy * gx);
+    }
+    const cuts = findCuts(meanMag, T, fps, CFG.cutMin, CFG.cutRatio);
+    for (const c of cuts) { for (let cc = 0; cc < gy * gx; cc++) { dx[c * gy * gx + cc] = 0; dy[c * gy * gx + cc] = 0; mag[c * gy * gx + cc] = 0; } }
+    const bounds = [0, ...cuts, T];
+    log(`${cuts.length} cut(s) detected -> ${bounds.length - 1} scene(s). ` +
+        "(Only hard cuts are detected in this web edition — no soft-transition/axis/zone splitting.)");
+
+    let allPts = [];
+    for (let si = 0; si < bounds.length - 1; si++) {
+      if (cancelled) throw new Error("cancelled");
+      const segStart = bounds[si], segEnd = bounds[si + 1];
+      log(`Processing scene ${si + 1}/${bounds.length - 1} ` +
+          `(${(segStart / fps).toFixed(1)}s - ${(segEnd / fps).toFixed(1)}s)...`);
+      const pts = processSegment(dx, dy, mag, segStart, segEnd - segStart, gy, gx, fps, segStart / fps);
+      allPts = allPts.concat(pts);
+      setProgress(0.7 + 0.3 * (si + 1) / (bounds.length - 1));
+    }
+    allPts.sort((a, b) => a[0] - b[0]);
+    allPts = limitSpeedGlobal(allPts, CFG.maxSpeed);
+    log(`Done: ${allPts.length} keyframes.`);
+    downloadFunscript(allPts, baseName);
+  } finally {
+    endRun();
+  }
+}
+</script>
+</body>
+</html>

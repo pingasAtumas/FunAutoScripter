@@ -255,6 +255,19 @@ def build_parser():
     g.add_argument("--fps", type=int, default=30, help="analysis frame rate")
     g.add_argument("--width", type=int, default=192, help="analysis width in pixels")
     g.add_argument("--cell", type=int, default=12, help="grid cell size in pixels")
+    g.add_argument("--flow-method", choices=["farneback", "dis"], default="farneback", dest="flow_method",
+                   help="dense optical flow algorithm. farneback (default) is the original, well-tested choice. "
+                        "dis (Dense Inverse Search) is typically several times faster on CPU, classical/non-AI like "
+                        "farneback, but less tested here -- verify result quality against real video before relying "
+                        "on it (see --accel-test for throughput on your hardware). Affects the flow cache (changing "
+                        "it recalculates)")
+    g.add_argument("--flow-winsize", type=int, default=15, dest="flow_winsize",
+                   help="Farneback averaging window size in pixels (only with --flow-method farneback). Larger is "
+                        "more robust to noise and fast motion but blurs fine detail and is slower; smaller keeps "
+                        "detail but is noisier. Affects the flow cache")
+    g.add_argument("--flow-dis-preset", choices=["ultrafast", "fast", "medium"], default="fast", dest="flow_dis_preset",
+                   help="DIS speed/quality preset (only with --flow-method dis). ultrafast is the quickest and "
+                        "coarsest, medium the slowest and most accurate. Affects the flow cache")
     g.add_argument("--chapters", metavar="auto|detect|none|FILE|TEXT", default="auto", help="chapters: different zoom, region and axis-ref over time. auto (default) uses <video>.chapters.json if it exists (the GUI saves it) and otherwise detects them from the flow; detect always detects (rewrites the file if it was saved by a detection); none = no chapters. Or a .json, or a text string 'T@ZOOM[@REGION[@i[@AXIS_REF]]];...' with times in seconds and '-' for none, e.g. '0@-;42.5@0.2:0.3:0.8:0.9@i@90'")
     g.add_argument("--chap-by", default="cuts,angle,zone,soft", help="what separates chapters: cuts (hard cuts), soft (soft transitions: fades, dissolves, slow scene changes), angle (motion axis changes), zone (motion moves to a different screen area). Comma-separated list")
     g.add_argument("--chap-sens", type=float, default=0.5, help="overall chapter detection sensitivity, 0 to 1. 0.5 uses settings as-is, higher lowers all thresholds (more chapters), lower raises them")

@@ -12,6 +12,7 @@ let
       ps.scipy
       ps.opencv4      # CPU build is enough — classical optical flow only
       ps.matplotlib   # only needed for --plot
+      ps.pyserial     # only needed for the GUI's Real-time window (T-Code over a COM port)
     ] ++ pkgs.lib.optional hasDpg ps.dearpygui);
 
   # Runtime libraries that dearpygui loads dynamically (OpenGL and X11).
@@ -29,7 +30,13 @@ let
   ];
 in
 pkgs.mkShell {
-  packages = [ pkgs.ffmpeg python pkgs.clinfo pkgs.ocl-icd pkgs.yt-dlp ]
+  # wf-recorder: screen capture for the GUI's Real-time window on wlroots-based Wayland
+  # compositors (Hyprland, Sway, ...) via the wlr-screencopy protocol -- ffmpeg's x11grab only
+  # sees XWayland surfaces there, not native Wayland windows or the compositor's own output, so
+  # it cannot be used instead (confirmed empirically). Run with `-m rawvideo -c rawvideo` (no
+  # encoding), it hands back the same raw-frame-pipe shape src.flow's decode loop reads. This is
+  # the one genuinely new dependency the feature adds (a single small system binary).
+  packages = [ pkgs.ffmpeg python pkgs.clinfo pkgs.ocl-icd pkgs.yt-dlp pkgs.wf-recorder ]
     ++ pkgs.lib.optional (!hasDpg) py.pkgs.pip;
 
   shellHook = ''

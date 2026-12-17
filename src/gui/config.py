@@ -93,6 +93,9 @@ PARAMS = [
     ("Flow (needs recalculation)", "width", "analysis width", "int", 96, 768, "%d", "f"),
     ("Flow (needs recalculation)", "cell", "cell (px)", "int", 6, 24, "%d", "f"),
     ("Flow (needs recalculation)", "fps", "analysis fps", "combo", None, ["15", "20", "24", "30", "60"], None, "f"),
+    ("Flow (needs recalculation)", "flow_method", "flow method", "combo", None, ["farneback", "dis"], None, "f"),
+    ("Flow (needs recalculation)", "flow_winsize", "Farneback window (px)", "int", 5, 31, "%d", "f"),
+    ("Flow (needs recalculation)", "flow_dis_preset", "DIS preset", "combo", None, ["ultrafast", "fast", "medium"], None, "f"),
 ]
 
 # Attribute promoted out of its group onto the Control toolbar, next to the preset picker.
@@ -194,6 +197,9 @@ TIPS = {
     "width": "Flow analysis width in pixels. Wider gives more detail but takes longer. Requires flow recalculation.",
     "cell": "Grid cell size in pixels. Requires flow recalculation.",
     "fps": "Frames per second for analysis. Lower is faster but may miss fast strokes. Requires flow recalculation.",
+    "flow_method": "Dense optical flow algorithm. Farneback is the original, well-tested choice. DIS is typically several times faster on CPU, classical/non-AI like Farneback, but less tested here -- verify quality against real video before relying on it. Help > Test acceleration reports throughput for both. Requires flow recalculation.",
+    "flow_winsize": "Farneback only. Averaging window size in pixels. Larger is more robust to noise and fast motion but blurs fine detail and is slower; smaller keeps detail but is noisier. Requires flow recalculation.",
+    "flow_dis_preset": "DIS only. Speed/quality preset. ultrafast is quickest and coarsest, medium is slowest and most accurate. Requires flow recalculation.",
 }
 TIPS_UI = {
     "b_open": "Choose a video to analyse.",
@@ -278,6 +284,11 @@ TIPS_UI = {
     "btn_bulk": "Processes the marked videos one after another.",
     "btn_bulk_apply": "Redoes the funscript for marked videos using current settings, only from cached flow. Never computes flow: videos without valid cache for the current width, cell and fps are skipped and shown in the summary. Also redoes videos that already have a script.",
     "ov_mode": "Which quantity colours the timeline. Hover over (?) to see each one.",
+    "p_pretranscode_width": "Width (widest side) of the downscaled proxy. Lower is faster to decode and process but loses detail.",
+    "p_pretranscode_encoder": "Encoder for the proxy. auto uses the GPU (NVENC) if an NVIDIA card is found, otherwise CPU (libx264). Decoding the source is always done on the CPU, regardless of this setting -- that is the whole point, since it's the hardware decoder running out of GPU memory on huge sources.",
+    "btn_pretranscode": "Makes a smaller, faster-to-decode copy of the open video next to it (<name>.pretranscode.mp4), for sources whose hardware decoder runs out of GPU memory at full resolution (e.g. 8K VR). Open that file instead to work on it -- when you save, the funscript is also copied back to pair with this original video.",
+    "btn_pretranscode_cancel": "Stops the running downscale. The partial output file may remain.",
+    "btn_pretranscode_delete": "Deletes this proxy video and its sidecar/cache files. Does not touch the original video or its funscript.",
 }
 AXMODES = ["(from settings)", "chapter", "down", "up", "left", "right", "auto", "angle"]
 SEL_MODES = [("none", "Automatic"), ("region", "Region (tracked area)"),
@@ -294,7 +305,8 @@ CH_COLORS = [(70, 120, 200), (60, 170, 130), (190, 110, 60), (150, 90, 190), (18
 WINDOWS = [("w_ctrl", "Control", True), ("w_video", "Video", True), ("w_vidctrl", "Video Controls", True),
            ("w_chapters", "Chapters", True), ("w_ov", "Overview", True), ("w_params", "Settings", True),
            ("w_tl", "Signals", True), ("w_folder", "Folder", False), ("w_online", "Online", False),
-           ("w_iw3", "3D Conversion", False)]
+           ("w_iw3", "3D Conversion", False), ("w_realtime", "Live Processing", False),
+           ("w_liveplay", "Live Playback", False), ("w_pretranscode", "Pre-downscale", False)]
 
 # Each theme starts from three colours (background, text, accent) and derives the rest from them.
 # head = headings, muted = secondary text, warn = warnings, fg = lines that must contrast with the background.

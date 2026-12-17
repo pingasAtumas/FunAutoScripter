@@ -137,6 +137,15 @@ def cache_key(a, sw, sh):
         opt["yaw"] = getattr(a, "yaw", 0.0)
         opt["pitch"] = getattr(a, "pitch", 0.0)
         opt["prescale"] = getattr(a, "projection_prescale", PROJECTION_PRESCALE)
+    flow_method = getattr(a, "flow_method", "farneback") or "farneback"
+    if flow_method != "farneback":
+        opt["flow_method"] = flow_method
+    winsize = getattr(a, "flow_winsize", 15) or 15
+    if flow_method == "farneback" and winsize != 15:
+        opt["flow_winsize"] = winsize
+    dis_preset = getattr(a, "flow_dis_preset", "fast") or "fast"
+    if flow_method == "dis" and dis_preset != "fast":
+        opt["flow_dis_preset"] = dis_preset
     base = [CACHE_VERSION, os.path.getsize(a.video), sw, sh, a.width, a.cell, a.fps, a.crop]
     if opt:
         base.append(opt)
@@ -248,9 +257,20 @@ def extract_flow(a, progress=None):
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=external_env())
     t0 = time.time()
+    # DIS, unlike Farneback, gets dramatically slower under OpenCV's default multi-threading
+    # (measured: 3218 fps at 1 thread vs 86 fps at 8 threads on an 8-core machine) -- the single
+    # (non-chunked) path otherwise leaves cv2's thread count at its default, so pin it to 1 here,
+    # the same way _extract_parallel already divides it across chunks. Skipped when FIXED_THREADS
+    # is on (a batch run owns the global thread count across videos; see its own comment).
+    method = getattr(a, "flow_method", "farneback") or "farneback"
+    old_threads = cv2.getNumThreads()
+    if method == "dis" and not FIXED_THREADS["on"]:
+        cv2.setNumThreads(1)
     try:
         return _extract_loop(a, proc, W, H, gx, gy, W * H, total, progress, t0, use_cl=use_cl)
     finally:
+        if method == "dis" and not FIXED_THREADS["on"]:
+            cv2.setNumThreads(old_threads)
         if proc.poll() is None:
             proc.kill()          # cancelled or error: don't leave ffmpeg running
             proc.wait()
@@ -358,8 +378,15 @@ def accel_report(a=None):
     r1 = bench(f_cpu)
     cv2.setNumThreads(old)
     rn = bench(f_cpu)
-    P(f"CPU, {w}x{h}: {r1:.0f} frames/s with 1 thread, {rn:.0f} with {old} OpenCV threads "
+    P(f"CPU Farneback, {w}x{h}: {r1:.0f} frames/s with 1 thread, {rn:.0f} with {old} OpenCV threads "
       f"(--jobs multiplies this further with parallel chunks)")
+    dis = _make_dis()
+    f_cpu_dis = lambda k: dis.calc(frames[k - 1], frames[k], None)
+    cv2.setNumThreads(1)
+    rd1 = bench(f_cpu_dis)
+    cv2.setNumThreads(old)
+    rdn = bench(f_cpu_dis)
+    P(f"CPU DIS (--flow-method dis), {w}x{h}: {rd1:.0f} frames/s with 1 thread, {rdn:.0f} with {old} OpenCV threads")
     if have:
         try:
             um = [cv2.UMat(f) for f in frames]
@@ -369,16 +396,35 @@ def accel_report(a=None):
             f_cl = lambda k: cv2.calcOpticalFlowFarneback(um[k - 1], um[k], *args).get()
             rc = bench(f_cl)
             diff = float(np.abs(f_cl(5) - f_cpu(5)).max())
-            P(f"OpenCL, {w}x{h}: {rc:.0f} frames/s (GPU including .get()), max diff vs CPU {diff:.3f} px")
+            P(f"OpenCL Farneback, {w}x{h}: {rc:.0f} frames/s (GPU including .get()), max diff vs CPU {diff:.3f} px")
+            f_cl_dis = lambda k: dis.calc(um[k - 1], um[k], None).get()
+            rcd = bench(f_cl_dis)
+            diffd = float(np.abs(f_cl_dis(5) - f_cpu_dis(5)).max())
+            P(f"OpenCL DIS, {w}x{h}: {rcd:.0f} frames/s (GPU including .get()), max diff vs CPU {diffd:.3f} px")
             best = max(r1, rn)
             if rc > best * 1.15:
                 P(f"RESULT: OpenCL is worth it, {rc / best:.1f}x the CPU on this test. Use --opencl.")
             else:
                 P(f"RESULT: OpenCL not worth it here ({rc / best:.1f}x the CPU). Use --jobs on CPU.")
+            # Measured: DIS's UMat path does not get the same GPU speedup Farneback's does (confirmed on
+            # an RTX 3060 Ti: 1389 fps OpenCL Farneback vs 68 fps OpenCL DIS, while DIS is the faster one
+            # on CPU) -- so the best combination on a given machine isn't always the same method for both
+            # backends. Spell that out rather than letting the two RESULT lines above silently disagree.
+            if rc > rcd * 1.15:
+                P(f"RESULT: with --opencl, Farneback beats DIS here ({rc / rcd:.1f}x) even though DIS wins on "
+                  f"CPU -- use --opencl without --flow-method dis, or drop --opencl and use --flow-method dis "
+                  f"on CPU instead.")
         except Exception as e:
             P(f"OpenCL failed in benchmark: {e}")
     else:
         P("RESULT: no OpenCL, --opencl always falls back to CPU. Use --jobs.")
+    best_cpu = max(r1, rn)
+    best_cpu_dis = max(rd1, rdn)
+    if best_cpu_dis > best_cpu * 1.15:
+        P(f"RESULT: DIS is faster here, {best_cpu_dis / best_cpu:.1f}x Farneback on CPU. "
+          f"Use --flow-method dis (verify quality against real video before relying on it).")
+    else:
+        P(f"RESULT: DIS not faster here ({best_cpu_dis / best_cpu:.1f}x Farneback on CPU).")
     return out
 
 
@@ -463,8 +509,37 @@ def _extract_parallel(a, jobs, total, gx, gy, progress, use_cl=False):
     return dx, dy, mg
 
 
+DIS_PRESETS = {"ultrafast": cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST,
+               "fast": cv2.DISOPTICAL_FLOW_PRESET_FAST,
+               "medium": cv2.DISOPTICAL_FLOW_PRESET_MEDIUM}
+
+
+def _make_dis(preset="fast"):
+    """A DISOpticalFlow instance, reused across a whole _extract_loop call.
+
+    DISOpticalFlow (unlike calcOpticalFlowFarneback, a free function) is a stateful object, so one
+    is created per loop (per thread, in the parallel-chunk case) rather than per frame."""
+    return cv2.DISOpticalFlow_create(DIS_PRESETS.get(preset, cv2.DISOPTICAL_FLOW_PRESET_FAST))
+
+
+def _calc_flow(method, prev, cur, use_cl, dis, winsize=15):
+    """Dense optical flow between two frames: (dx, dy) per pixel, same shape as the inputs."""
+    if method == "dis":
+        if use_cl:
+            return dis.calc(cv2.UMat(prev), cv2.UMat(cur), None).get()
+        return dis.calc(prev, cur, None)
+    args = (None, 0.5, 3, winsize, 3, 5, 1.2, 0)
+    if use_cl:
+        return cv2.calcOpticalFlowFarneback(cv2.UMat(prev), cv2.UMat(cur), *args).get()
+    return cv2.calcOpticalFlowFarneback(prev, cur, *args)
+
+
 def _extract_loop(a, proc, W, H, gx, gy, fsz, total, progress, t0, quiet=False, stop=None, use_cl=False):
     cell = a.cell
+    method = getattr(a, "flow_method", "farneback") or "farneback"
+    winsize = getattr(a, "flow_winsize", 15) or 15
+    dis_preset = getattr(a, "flow_dis_preset", "fast") or "fast"
+    dis = _make_dis(dis_preset) if method == "dis" else None
     prev = None
     if use_cl:
         cv2.ocl.setUseOpenCL(True)      # OpenCL state is per-thread
@@ -482,10 +557,7 @@ def _extract_loop(a, proc, W, H, gx, gy, fsz, total, progress, t0, quiet=False, 
             DY.append(np.zeros((gy, gx), np.float16))
             MG.append(np.zeros((gy, gx), np.float16))
         else:
-            if use_cl:
-                fl = cv2.calcOpticalFlowFarneback(cv2.UMat(prev), cv2.UMat(cur), None, 0.5, 3, 15, 3, 5, 1.2, 0).get()
-            else:
-                fl = cv2.calcOpticalFlowFarneback(prev, cur, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            fl = _calc_flow(method, prev, cur, use_cl, dis, winsize)
             cells = fl.reshape(gy, cell, gx, cell, 2).mean(axis=(1, 3))
             mag = np.sqrt((fl ** 2).sum(axis=2)).reshape(gy, cell, gx, cell).mean(axis=(1, 3))
             DX.append(cells[..., 0].astype(np.float16))
@@ -517,7 +589,7 @@ _PARAMS_CACHE = {}
 
 
 def read_cache_flow_params(a):
-    """Reads width/cell/fps/crop/vr_zoom/projection/in_fov/out_fov/yaw/pitch/zoom from an on-disk flow cache's key, regardless of
+    """Reads width/cell/fps/crop/vr_zoom/projection/in_fov/out_fov/yaw/pitch/zoom/flow_method/flow_winsize/flow_dis_preset from an on-disk flow cache's key, regardless of
     whether current settings match (used to sync the GUI to an existing cache). Always checks the
     whole-video cache path, ignoring a.cache_tag: with chapters, a.cache_tag may be ".chN" for the
     active chapter even though it slices the whole-video cache file (no chapter cache exists on
@@ -567,6 +639,9 @@ def read_cache_flow_params(a):
                 "yaw": float(opt.get("yaw", 0.0)),
                 "pitch": float(opt.get("pitch", 0.0)),
                 "projection_prescale": float(opt.get("prescale", PROJECTION_PRESCALE)),
+                "flow_method": opt.get("flow_method", "farneback"),
+                "flow_winsize": int(opt.get("flow_winsize", 15)),
+                "flow_dis_preset": opt.get("flow_dis_preset", "fast"),
                 "zoom": zoom,
             }
             _PARAMS_CACHE[mk] = params

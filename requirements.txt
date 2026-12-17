@@ -6,3 +6,6 @@ matplotlib
 
 # GUI only (funautoscripter_gui.py) — not needed for the CLI or Docker CLI image
 dearpygui
+
+# GUI's Real-time window only — T-Code output over a COM/serial port
+pyserial

@@ -169,6 +169,9 @@ class App:
         self.rt_live_capture_geom = None
         self.rt_status = "idle"
         self.rt_error = ""
+        self._live_tx_n = None  # last buffer length the Signals window's x-axis was fit to --
+                                 # see _update_live_timeline(), lets the user's own zoom/pan stick
+                                 # once the buffer is full instead of resetting every tick
         # Live Playback window: connects a COM port and streams whatever position is currently
         # available -- the Live Processing window's live tracking if it's running, otherwise
         # the already-computed/loaded funscript (self.res["pts"]/self.res["pts2"] or
@@ -3298,6 +3301,7 @@ class App:
             self.rt_source.close()
             self.rt_source = None
         self.rt_live_capture_geom = None
+        self._live_tx_n = None   # next run re-fits the Signals window's x-axis from scratch
         if self.mode == "rt_region":
             self.set_mode("none")   # the preview it was drawn over just went away
         self.rt_status = "idle"
@@ -3417,7 +3421,16 @@ class App:
                 dpg.set_value("s_predict", [[t_last, t_last + lead_shown], [r["pos"][-1], predicted]])
             else:
                 dpg.set_value("s_predict", [[], []])
-        dpg.set_axis_limits("tx0", 0.0, n / fps)
+        # Only (re)set the x-axis range while the buffer is still filling up (n growing from 0
+        # towards buffer_s) -- once full, n never changes again, and resetting the range every
+        # tick regardless would fight any zoom/pan the user does to see the (small, ~max_lead_s
+        # wide) predicted segment near the right edge, snapping back to the full buffer width
+        # 60 times a second. The window itself always spans [0, buffer_s] once full, so "near
+        # now" (the right edge) stays at the same x position tick to tick -- a manual zoom there
+        # stays meaningfully zoomed, it doesn't need to track a moving target.
+        if n != self._live_tx_n:
+            self._live_tx_n = n
+            dpg.set_axis_limits("tx0", 0.0, n / fps)
 
     # --------------------------------------------------------- live playback (COM port)
     def build_liveplay_panel(self):

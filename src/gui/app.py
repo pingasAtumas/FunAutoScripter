@@ -161,6 +161,8 @@ class App:
         self.rt_capture_height = int(self.cfg.get("rt_capture_height", 720))
         self.rt_fps = int(self.cfg.get("rt_fps", 60))
         self.rt_buffer_s = float(self.cfg.get("rt_buffer_s", 12.0))
+        self.rt_view_w_s = float(self.cfg.get("rt_view_w_s", 2.0))  # Signals window view width
+                                                                      # while Live Processing runs
         self.rt_source = None
         self.rt_engine = None
         # (x, y, width, height) the running ScreenSource was actually started with -- used to map
@@ -169,9 +171,6 @@ class App:
         self.rt_live_capture_geom = None
         self.rt_status = "idle"
         self.rt_error = ""
-        self._live_tx_n = None  # last buffer length the Signals window's x-axis was fit to --
-                                 # see _update_live_timeline(), lets the user's own zoom/pan stick
-                                 # once the buffer is full instead of resetting every tick
         # Live Playback window: connects a COM port and streams whatever position is currently
         # available -- the Live Processing window's live tracking if it's running, otherwise
         # the already-computed/loaded funscript (self.res["pts"]/self.res["pts2"] or
@@ -347,7 +346,7 @@ class App:
             "pretranscode_encoder": self.pretranscode_encoder,
             "rt_capture_x": self.rt_capture_x, "rt_capture_y": self.rt_capture_y,
             "rt_capture_width": self.rt_capture_width, "rt_capture_height": self.rt_capture_height,
-            "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s,
+            "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s, "rt_view_w_s": self.rt_view_w_s,
             "lp_serial_port": self.lp_serial_port, "lp_baud": self.lp_baud,
             "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id, "lp_offset_s": self.lp_offset_s,
             "lp_min_pos": self.lp_min_pos, "lp_max_pos": self.lp_max_pos, "lp_invert": self.lp_invert,
@@ -3218,6 +3217,15 @@ class App:
             dpg.add_text("How much trailing history sig.compute() re-runs over every frame.\n"
                          "Must comfortably exceed norm_window (Settings window) so it has real\n"
                          "history to normalise against.", wrap=360)
+        dpg.add_slider_float(label="Signals view width (s)", default_value=self.rt_view_w_s,
+                              min_value=0.05, max_value=30.0, tag="p_rt_vieww",
+                              callback=lambda s, v: setattr(self, "rt_view_w_s", v))
+        with dpg.tooltip("p_rt_vieww"):
+            dpg.add_text("How many seconds of the trailing buffer the Signals window's \"Script\"/\n"
+                         "\"Integral\" plots show, continuously following the newest sample (the\n"
+                         "right edge is always \"now\") -- turn this down to actually see a short\n"
+                         "predicted segment (at most \"max lead (ms)\" wide) instead of it being a\n"
+                         "sliver against the full buffer (s) width.", wrap=360)
         with dpg.group(horizontal=True):
             dpg.add_button(label="Start", tag="btn_rt_start", callback=lambda: self.start_realtime())
             dpg.add_button(label="Stop", tag="btn_rt_stop", callback=lambda: self.stop_realtime())
@@ -3301,7 +3309,6 @@ class App:
             self.rt_source.close()
             self.rt_source = None
         self.rt_live_capture_geom = None
-        self._live_tx_n = None   # next run re-fits the Signals window's x-axis from scratch
         if self.mode == "rt_region":
             self.set_mode("none")   # the preview it was drawn over just went away
         self.rt_status = "idle"
@@ -3411,26 +3418,25 @@ class App:
         dpg.set_value("s_fs", [[], []])
         pts = r.get("pts") or []
         dpg.set_value("s_kf", [[p[0] / 1000.0 for p in pts], [p[1] for p in pts]])
+        t_last = tl[-1]
+        lead_shown = 0.0  # how far past "now" the view needs to reach to show the prediction
         if dpg.does_item_exist("s_predict"):
             if self.lp_predict and engine.latest_frame_ts is not None:
                 lag_s, kw = self._lp_predict_lead_and_kwargs(engine)
-                t_last = tl[-1]
                 predicted = engine.predict_pos(lag_s, axis=1, **kw)
                 lead_shown = min(lag_s, kw["max_lead_s"])  # predict_pos() clips internally too --
                                                             # keep the drawn line's reach honest
                 dpg.set_value("s_predict", [[t_last, t_last + lead_shown], [r["pos"][-1], predicted]])
             else:
                 dpg.set_value("s_predict", [[], []])
-        # Only (re)set the x-axis range while the buffer is still filling up (n growing from 0
-        # towards buffer_s) -- once full, n never changes again, and resetting the range every
-        # tick regardless would fight any zoom/pan the user does to see the (small, ~max_lead_s
-        # wide) predicted segment near the right edge, snapping back to the full buffer width
-        # 60 times a second. The window itself always spans [0, buffer_s] once full, so "near
-        # now" (the right edge) stays at the same x position tick to tick -- a manual zoom there
-        # stays meaningfully zoomed, it doesn't need to track a moving target.
-        if n != self._live_tx_n:
-            self._live_tx_n = n
-            dpg.set_axis_limits("tx0", 0.0, n / fps)
+        # Continuously follows the newest sample, showing the trailing rt_view_w_s seconds of it
+        # -- a precise, numeric "zoom" (the "Signals view width (s)" slider) rather than relying
+        # on mouse drag/scroll (this plot has box-select disabled, and scroll-zoom alone can't
+        # comfortably dial in something as small as a 50ms window). The right edge extends past
+        # "now" by lead_shown when predicting -- the predicted point is in the *future*, so a
+        # view ending exactly at "now" clips it off the right edge entirely; without this the
+        # predicted segment is invisible regardless of how narrow the view is.
+        dpg.set_axis_limits("tx0", max(0.0, t_last + lead_shown - self.rt_view_w_s), t_last + lead_shown)
 
     # --------------------------------------------------------- live playback (COM port)
     def build_liveplay_panel(self):

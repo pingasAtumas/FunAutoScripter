@@ -10,8 +10,11 @@ src.realtime.makima.TrailingMakimaSmoother, with MS set to the actual time since
 command, so short-interval device-side interpolation fills in the (usually sub-frame) gaps.
 
 Per-axis safety settings (independent of the funscript's own --max-speed/--invert, which only
-affect offline keyframe generation, not live pacing) are applied in push() -- see configure().
+affect offline keyframe generation, not live pacing) and a connection-level output delay are
+applied in push() -- see configure()/configure_delay().
 """
+from collections import deque
+
 import serial
 import serial.tools.list_ports
 
@@ -42,6 +45,8 @@ class TCodeOutput:
         self._last_t_ms = {}        # axis_id -> t_ms of the last value actually sent
         self._last_sent_pos = {}    # axis_id -> pos (post invert/rescale) of the last value actually sent
         self._settings = {}         # axis_id -> dict, see _DEFAULT_SETTINGS
+        self._delay_buf = {}        # axis_id -> deque of (t_ms, pos_after_rescale)
+        self.output_delay_ms = 0.0  # connection-level, not per-axis
         self.error = None   # set if a write ever fails (device unplugged, fd invalidated, ...)
 
     def configure(self, axis_id, min_pos=None, max_pos=None, invert=None, max_speed=None,
@@ -61,6 +66,11 @@ class TCodeOutput:
         if min_interval_ms is not None:
             s["min_interval_ms"] = min_interval_ms
 
+    def configure_delay(self, output_delay_ms):
+        """Connection-level dispatch delay (ms), applied equally to every axis on this
+        connection -- see push()'s delay-buffer step. 0 = off (identity, no buffering)."""
+        self.output_delay_ms = max(0.0, output_delay_ms)
+
     def push(self, t_ms, pos, axis_id=None):
         """Never raises: a mid-session serial failure (device unplugged, OS invalidates the fd,
         ...) used to propagate straight up through tick_liveplay()/tick_realtime() and crash the
@@ -76,6 +86,17 @@ class TCodeOutput:
             pos = 100.0 - pos
         lo, hi = s["min_pos"], s["max_pos"]
         pos = lo + (pos / 100.0) * (hi - lo)
+
+        if self.output_delay_ms > 0:
+            buf = self._delay_buf.setdefault(axis_id, deque())
+            buf.append((t_ms, pos))
+            cutoff = t_ms - self.output_delay_ms
+            chosen = None
+            while buf and buf[0][0] <= cutoff:
+                chosen = buf.popleft()
+            if chosen is None:
+                return  # delay not filled yet for this axis
+            t_ms, pos = chosen
 
         last_t = self._last_t_ms.get(axis_id)
         last_pos = self._last_sent_pos.get(axis_id)

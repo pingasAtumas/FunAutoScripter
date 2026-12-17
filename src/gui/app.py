@@ -190,6 +190,10 @@ class App:
         self.lp2_invert = bool(self.cfg.get("lp2_invert", False))
         self.lp2_max_speed = float(self.cfg.get("lp2_max_speed", 0.0))
         self.lp2_min_interval_ms = float(self.cfg.get("lp2_min_interval_ms", 0.0))
+        # Connection-level dispatch delay (TCodeOutput.configure_delay()), not per-axis --
+        # shifts when a value is sent over serial, distinct from lp_offset_s above which shifts
+        # which point of the funscript timeline is sampled.
+        self.lp_output_delay_ms = float(self.cfg.get("lp_output_delay_ms", 0.0))
         self.lp_output = None
         self.lp_spline = None
         self.lp_spline2 = None
@@ -334,6 +338,7 @@ class App:
             "lp_max_speed": self.lp_max_speed, "lp_min_interval_ms": self.lp_min_interval_ms,
             "lp2_min_pos": self.lp2_min_pos, "lp2_max_pos": self.lp2_max_pos, "lp2_invert": self.lp2_invert,
             "lp2_max_speed": self.lp2_max_speed, "lp2_min_interval_ms": self.lp2_min_interval_ms,
+            "lp_output_delay_ms": self.lp_output_delay_ms,
             "windows": {t: bool(dpg.get_value("mi_" + t)) for t, _, _ in WINDOWS},
             "ov_mode": dpg.get_value("ov_mode"),
             "live": dpg.get_value("p_live"),
@@ -3333,6 +3338,9 @@ class App:
                          "video playback -- positive plays it later (compensates for a device "
                          "that reacts slowly), negative earlier. Only affects the pre-processed "
                          "source, not Live Processing's live tracking.", wrap=360)
+        dpg.add_slider_float(label="output delay (ms)", default_value=self.lp_output_delay_ms, min_value=0.0,
+                              max_value=1000.0, tag="p_lp_delay",
+                              callback=lambda s, v: (setattr(self, "lp_output_delay_ms", v), self._apply_lp_settings()))
         self._build_liveplay_axis_limits("axis 1 limits", "lp_", "p_lp_")
         self._build_liveplay_axis_limits("axis 2 limits (dual-axis)", "lp2_", "p_lp2_")
         with dpg.group(horizontal=True):
@@ -3378,6 +3386,7 @@ class App:
         self.lp_output.configure(self.lp_axis2_id, min_pos=self.lp2_min_pos, max_pos=self.lp2_max_pos,
                                   invert=self.lp2_invert, max_speed=self.lp2_max_speed,
                                   min_interval_ms=self.lp2_min_interval_ms)
+        self.lp_output.configure_delay(self.lp_output_delay_ms)
 
     def refresh_lp_ports(self):
         ports = rt.list_ports()

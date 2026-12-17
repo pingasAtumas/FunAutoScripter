@@ -289,6 +289,7 @@ TIPS_UI = {
     "btn_pretranscode": "Makes a smaller, faster-to-decode copy of the open video next to it (<name>.pretranscode.mp4), for sources whose hardware decoder runs out of GPU memory at full resolution (e.g. 8K VR). Open that file instead to work on it -- when you save, the funscript is also copied back to pair with this original video.",
     "btn_pretranscode_cancel": "Stops the running downscale. The partial output file may remain.",
     "btn_pretranscode_delete": "Deletes this proxy video and its sidecar/cache files. Does not touch the original video or its funscript.",
+    "p_lp_delay": "Delays sending each value over serial by this many milliseconds, to compensate for a device's own mechanical or communication latency. Independent of 'time offset (s)' above, which shifts which point of the funscript timeline is sampled, not when the result is dispatched.",
     "p_lp_minpos": "Rescales the full 0-100 output range so 0 maps to this value instead of 0 -- the whole motion range is preserved, just compressed/shifted, not clipped. Independent of the funscript's own --invert/--max-speed.",
     "p_lp_maxpos": "Rescales the full 0-100 output range so 100 maps to this value instead of 100 -- the whole motion range is preserved, just compressed/shifted, not clipped. Independent of the funscript's own --invert/--max-speed.",
     "p_lp_invert": "Inverts this axis's output (100 - position) at the device connection, independent of the funscript's own --invert.",

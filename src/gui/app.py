@@ -163,6 +163,10 @@ class App:
         self.rt_buffer_s = float(self.cfg.get("rt_buffer_s", 12.0))
         self.rt_source = None
         self.rt_engine = None
+        # (x, y, width, height) the running ScreenSource was actually started with -- used to map
+        # a drag-selection on the live preview back to absolute screen pixels, since rt_capture_*
+        # above may have since been edited without restarting capture. None while not running.
+        self.rt_live_capture_geom = None
         self.rt_status = "idle"
         self.rt_error = ""
         # Live Playback window: connects a COM port and streams whatever position is currently
@@ -2137,7 +2141,9 @@ class App:
 
     # -------------------------------------------------- region and zoom (mouse)
     def set_mode(self, mode):
-        if mode != "none" and self.src is not None and not self.bulk:
+        # "rt_region" (screen-capture region, Live Processing) has nothing to do with the open
+        # video's chapters -- skip the offline chapter-activation side effect for it.
+        if mode not in ("none", "rt_region") and self.src is not None and not self.bulk:
             ci = self.chapter_at(self.t)
             if ci != self.active and not self.busy():
                 self.activate(ci, jump=False)
@@ -2146,13 +2152,13 @@ class App:
         if label is not None:
             dpg.set_value("sel_mode", label)
         self.axis_drag = None
-        self.rect_reset = mode in ("region", "zoom")
+        self.rect_reset = mode in ("region", "zoom", "rt_region")
         self.dirty_view = True
 
     def place_rect(self):
         """Places the rectangle at the current selection (or centred), in screen pixels (origin top-left)."""
         ox, oy, fw, fh = self.view
-        spec = self.a.region if self.mode == "region" else self.a.zoom
+        spec = self.a.region if self.mode == "region" else self.a.zoom if self.mode == "zoom" else None
         f = [0.2, 0.2, 0.8, 0.8]
         if spec:
             f = [float(v) for v in spec.split(":")]
@@ -2282,6 +2288,10 @@ class App:
         if x1 - x0 < 0.03 or y1 - y0 < 0.03:
             self.status = "selection too small"
             return
+        if self.mode == "rt_region":
+            self._apply_rt_region_selection(x0, y0, x1, y1)
+            self.set_mode("none")
+            return
         spec = f"{x0:.4f}:{y0:.4f}:{x1:.4f}:{y1:.4f}"
         if self.mode == "region":
             if self.geometry_stale():
@@ -2296,6 +2306,34 @@ class App:
         self.sync_chapter()
         self.set_mode("none")
 
+    def _apply_rt_region_selection(self, fx0, fy0, fx1, fy1):
+        """Converts a fractional drag-selection on the Live Processing preview into absolute
+        compositor-output pixel coordinates, using the geometry the running ScreenSource was
+        actually started with (self.rt_live_capture_geom) -- not the possibly-since-edited
+        rt_capture_* fields, so the mapping always matches what's actually on screen in the
+        preview. Restarts capture with the refined geometry if it was running, since wf-recorder's
+        capture area is fixed for the life of the process."""
+        geom = self.rt_live_capture_geom
+        if geom is None:
+            self.status = "start Live Processing first, to have a live preview to select from"
+            return
+        gx, gy, gw, gh = geom
+        self.rt_capture_x = gx + int(round(fx0 * gw))
+        self.rt_capture_y = gy + int(round(fy0 * gh))
+        self.rt_capture_width = max(2, int(round((fx1 - fx0) * gw)))
+        self.rt_capture_height = max(2, int(round((fy1 - fy0) * gh)))
+        for tag, val in (("p_rt_x", self.rt_capture_x), ("p_rt_y", self.rt_capture_y),
+                          ("p_rt_w", self.rt_capture_width), ("p_rt_h", self.rt_capture_height)):
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, val)
+        was_running = self.rt_engine is not None
+        if was_running:
+            self.stop_realtime()
+            self.start_realtime()
+        self.status = (f"capture region set to {self.rt_capture_width}x{self.rt_capture_height} "
+                        f"at {self.rt_capture_x},{self.rt_capture_y}"
+                        + (", restarted capture" if was_running else ""))
+
     def clear_selection(self):
         if self.mode == "axis":                  # clearing direction reverts to the settings default
             self.chapters[self.active]["axis_ref"] = None
@@ -2304,6 +2342,9 @@ class App:
             self.chapter_changed()
             return
         if self.mode == "axisangle":              # cancel drawing without touching region/zoom
+            self.set_mode("none")
+            return
+        if self.mode == "rt_region":               # cancel without touching the capture geometry
             self.set_mode("none")
             return
         if self.mode == "region" or (self.mode == "none" and self.a.region and not self.a.zoom):
@@ -3138,6 +3179,19 @@ class App:
             dpg.add_input_int(label="height", default_value=self.rt_capture_height, width=90, tag="p_rt_h",
                                callback=lambda s, v: setattr(self, "rt_capture_height", v))
         dpg.add_button(label="Detect focused monitor (Hyprland)", callback=lambda: self.detect_rt_monitor())
+        with dpg.group(horizontal=True, tag="g_rt_select_start"):
+            dpg.add_button(label="Select capture region (drag on video)", tag="btn_rt_select_region",
+                           callback=lambda: self.start_rt_region_select())
+        with dpg.tooltip("btn_rt_select_region"):
+            dpg.add_text("Requires Live Processing to already be running (Start below), so there's "
+                         "a live preview to drag over. Drag a rectangle in the Video window above, "
+                         "then Apply -- x/y/width/height are updated from where you dragged (mapped "
+                         "back to real screen pixels) and capture restarts with that refined area.",
+                         wrap=360)
+        with dpg.group(horizontal=True, tag="g_rt_select_actions", show=False):
+            dpg.add_button(label="Apply", tag="btn_rt_select_apply", callback=lambda: self.apply_selection())
+            dpg.add_button(label="Cancel", tag="btn_rt_select_cancel", callback=lambda: self.clear_selection())
+        self.txt("muted", "", tag="rt_select_hint", wrap=320)
         dpg.add_input_int(label="capture fps", default_value=self.rt_fps, width=90, tag="p_rt_fps",
                            callback=lambda s, v: setattr(self, "rt_fps", v))
         dpg.add_slider_float(label="buffer (s)", default_value=self.rt_buffer_s, min_value=2.0, max_value=30.0,
@@ -3187,6 +3241,15 @@ class App:
         except Exception as e:
             self.status = f"detect monitor failed: {e}"
 
+    def start_rt_region_select(self):
+        """Enters "rt_region" drag-selection mode on the live preview -- needs a running
+        ScreenSource already (self.rt_live_capture_geom), since the mapping back to screen
+        pixels depends on the exact geometry it was started with."""
+        if self.rt_engine is None:
+            self.status = "start Live Processing first, to have a live preview to select from"
+            return
+        self.set_mode("rt_region")
+
     def start_realtime(self):
         if self.rt_engine is not None:
             return
@@ -3199,6 +3262,8 @@ class App:
             self.rt_engine = rt.SlidingWindowEngine(self.rt_source, a, output=None,
                                                      buffer_s=self.rt_buffer_s)
             self.rt_engine.start()
+            self.rt_live_capture_geom = (self.rt_capture_x, self.rt_capture_y,
+                                          self.rt_capture_width, self.rt_capture_height)
             self.rt_status, self.rt_error = "running", ""
         except Exception as e:
             self.rt_status, self.rt_error = "failed to start", str(e)
@@ -3206,6 +3271,7 @@ class App:
                 self.rt_source.close()
                 self.rt_source = None
             self.rt_engine = None
+            self.rt_live_capture_geom = None
         self.status = self.rt_status + (f" ({self.rt_error})" if self.rt_error else "")
 
     def stop_realtime(self):
@@ -3215,6 +3281,9 @@ class App:
         if self.rt_source:
             self.rt_source.close()
             self.rt_source = None
+        self.rt_live_capture_geom = None
+        if self.mode == "rt_region":
+            self.set_mode("none")   # the preview it was drawn over just went away
         self.rt_status = "idle"
         self.status = "real-time stopped"
         if self.res is not None:
@@ -3231,6 +3300,13 @@ class App:
         preview/plot here) and surfaces capture errors, without re-reading self.rt_engine more
         than once -- confirmed to race with the Stop button's callback (which sets it to None)
         and crash with a bare AttributeError if read again mid-tick."""
+        if dpg.does_item_exist("g_rt_select_start"):
+            dpg.configure_item("g_rt_select_start", show=self.mode != "rt_region")
+        if dpg.does_item_exist("g_rt_select_actions"):
+            dpg.configure_item("g_rt_select_actions", show=self.mode == "rt_region")
+        if dpg.does_item_exist("rt_select_hint"):
+            dpg.set_value("rt_select_hint", "drag a rectangle on the Video window above, then Apply"
+                          if self.mode == "rt_region" else "")
         engine = self.rt_engine
         if engine is None:
             if dpg.does_item_exist("rt_status_text"):
@@ -3255,7 +3331,10 @@ class App:
         """Writes the engine's latest captured frame (plus its region-box overlay, in green)
         directly into self.buf, the same raw-texture buffer render() writes into for normal
         offline playback -- the Video window displays whatever is in it either way, so this
-        needs no separate preview widget."""
+        needs no separate preview widget. Also sets self.view to this frame's letterbox and
+        draws the generic drag-rectangle (draw_sel/handle_mouse, normally offline-only) so the
+        "rt_region" mode (selecting the screen-capture area, see _apply_rt_region_selection) can
+        reuse that machinery directly on the live preview."""
         frame = engine.latest_frame
         gray = frame if frame.ndim == 2 else frame.mean(axis=2).astype(np.uint8)
         h, w = gray.shape
@@ -3263,6 +3342,10 @@ class App:
         fw, fh = max(2, int(w * s)), max(2, int(h * s))
         img = cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA)
         ox, oy = (CW - fw) // 2, (CH - fh) // 2
+        self.view = (ox, oy, fw, fh)
+        if self.rect_reset and self.mode == "rt_region":
+            self.rect_reset = False
+            self.place_rect()
         canvas = np.full((CH, CW, 3), 24, np.uint8)
         canvas_gray = np.full((CH, CW), 24, np.uint8)
         canvas_gray[oy:oy + fh, ox:ox + fw] = img
@@ -3277,6 +3360,8 @@ class App:
             bx0, by0 = ox + int(fx0 * w * s), oy + int(fy0 * h * s)
             bx1, by1 = ox + int(fx1 * w * s), oy + int(fy1 * h * s)
             cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (0, 255, 0), 2)
+        if self.mode == "rt_region":
+            self.draw_sel(canvas)
         self.buf[..., :3] = canvas[..., ::-1] * (1.0 / 255.0)
         self.buf[..., 3] = 1.0
 
@@ -4547,6 +4632,9 @@ class App:
     def render(self):
         if self.src is None:
             return
+        if self.mode == "rt_region":
+            return  # selecting a screen-capture region: the Video window shows the live preview
+                     # exclusively (_render_live_frame), regardless of any offline video also open
         a = self.a
         zoom_mode = self.mode == "zoom"
         ci = self.chapter_at(self.t)

@@ -4,6 +4,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- Added "Select capture region (drag on video)" to Live Processing: drag a rectangle directly on the live preview in the Video window instead of typing x/y/width/height, by reusing the offline pipeline's own drag-rectangle selection machinery on the live frame. Maps the dragged fraction back to absolute screen pixels using the geometry the running capture was actually started with, then restarts capture with the refined area.
+
 - Moved explanatory paragraphs out of several GUI windows (Online, 3D Conversion, Live Processing, Live Playback, Pre-downscale) and into tooltips on their header or the most relevant control, so the grey text left in each window is only state/status/log output, not help copy.
 
 - Added a "time offset (s)" slider to Live Playback: shifts the pre-processed funscript curve's sample time relative to video playback (positive plays it later, to compensate for a device that reacts slowly; negative plays it earlier) -- `_lp_current_pos()`. Only affects the pre-processed source, not Live Processing's live tracking (there's no "funscript timeline" there to shift).

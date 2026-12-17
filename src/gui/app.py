@@ -173,6 +173,11 @@ class App:
         self.lp_baud = int(self.cfg.get("lp_baud", 115200))
         self.lp_axis_id = self.cfg.get("lp_axis_id", "L0")
         self.lp_axis2_id = self.cfg.get("lp_axis2_id", "L2")
+        self.lp_offset_s = float(self.cfg.get("lp_offset_s", 0.0))   # shifts the pre-processed
+                                                                      # curve's sample time only
+                                                                      # (not live tracking), to
+                                                                      # compensate for device
+                                                                      # response lag or A/V sync
         self.lp_output = None
         self.lp_spline = None
         self.lp_spline2 = None
@@ -312,7 +317,7 @@ class App:
             "rt_capture_width": self.rt_capture_width, "rt_capture_height": self.rt_capture_height,
             "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s,
             "lp_serial_port": self.lp_serial_port, "lp_baud": self.lp_baud,
-            "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id,
+            "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id, "lp_offset_s": self.lp_offset_s,
             "windows": {t: bool(dpg.get_value("mi_" + t)) for t, _, _ in WINDOWS},
             "ov_mode": dpg.get_value("ov_mode"),
             "live": dpg.get_value("p_live"),
@@ -3305,6 +3310,13 @@ class App:
                       width=100, callback=lambda s, v: setattr(self, "lp_axis_id", v))
         dpg.add_combo(["L0", "L1", "L2", "R0", "R1", "R2"], label="axis 2 (dual-axis)", default_value=self.lp_axis2_id,
                       width=100, callback=lambda s, v: setattr(self, "lp_axis2_id", v))
+        dpg.add_slider_float(label="time offset (s)", default_value=self.lp_offset_s, min_value=-2.0, max_value=2.0,
+                              tag="p_lp_offset", callback=lambda s, v: setattr(self, "lp_offset_s", v))
+        with dpg.tooltip("p_lp_offset"):
+            dpg.add_text("Shifts the pre-processed funscript curve's sample time relative to "
+                         "video playback -- positive plays it later (compensates for a device "
+                         "that reacts slowly), negative earlier. Only affects the pre-processed "
+                         "source, not Live Processing's live tracking.", wrap=360)
         with dpg.group(horizontal=True):
             dpg.add_button(label="Connect", tag="btn_lp_start", callback=lambda: self.connect_liveplay())
             dpg.add_button(label="Disconnect", tag="btn_lp_stop", callback=lambda: self.disconnect_liveplay())
@@ -3348,15 +3360,18 @@ class App:
 
     def _lp_current_pos(self):
         """(pos1, pos2_or_None) from whichever source is actually live right now: the Live
-        Processing engine if it's running (live tracking), else the pre-processed curve sampled
-        at the video's own playback time. Returns (None, None) if neither is available yet."""
+        Processing engine if it's running (live tracking -- lp_offset_s does NOT apply here,
+        there is no "funscript timeline" to shift), else the pre-processed curve sampled at the
+        video's own playback time plus lp_offset_s (positive = play the curve later relative to
+        the video, to compensate for device response lag or A/V sync; negative = earlier).
+        Returns (None, None) if neither is available yet."""
         engine = self.rt_engine
         if engine is not None and engine.latest_result is not None:
             return engine.latest_pos, engine.latest_pos2
         self._ensure_lp_splines()
         if self.lp_spline is None or self.src is None:
             return None, None
-        t_ms = self.t * 1000.0
+        t_ms = (self.t + self.lp_offset_s) * 1000.0
         lo, hi = float(self.lp_times[0]), float(self.lp_times[-1])
         pos1 = float(np.clip(self.lp_spline(np.clip(t_ms, lo, hi)), 0.0, 100.0))
         pos2 = None

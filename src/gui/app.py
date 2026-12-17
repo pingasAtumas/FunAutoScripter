@@ -4619,16 +4619,22 @@ class App:
         if ref is None:
             txt = "100: continuity (auto)"
         else:
+            # ref is the real physical motion axis -- the arrow itself must never flip with
+            # "invert" (it isn't a statement about 0/100, just which way the screen motion
+            # actually goes). Only which end gets the "100" vs "0" label flips, exactly like the
+            # velocity arrow elsewhere in this function (whose arrowedLine uses the unmodified
+            # ux, uy and only its 0/100 end markers use the invert-flipped dx, dy).
+            rx, ry = ref
             s = -1.0 if self.eff_invert() else 1.0
-            ux, uy = s * ref[0], s * ref[1]
+            lx, ly = s * rx, s * ry   # label placement only
             cx, cy, R = 38, 38, 24
             CY = (255, 220, 0)
             cv2.circle(img, (cx, cy), R + 6, (30, 30, 30), -1)
             cv2.circle(img, (cx, cy), R + 6, (120, 120, 120), 1)
-            cv2.arrowedLine(img, (int(cx - ux * R), int(cy - uy * R)), (int(cx + ux * R), int(cy + uy * R)), CY, 3,
+            cv2.arrowedLine(img, (int(cx - rx * R), int(cy - ry * R)), (int(cx + rx * R), int(cy + ry * R)), CY, 3,
                             tipLength=0.35)
-            fl.put(img, "100", (int(cx + ux * (R + 13) - 10), int(cy + uy * (R + 13) + 4)), 0.35, CY)
-            fl.put(img, "0", (int(cx - ux * (R + 11) - 3), int(cy - uy * (R + 11) + 4)), 0.35, (200, 200, 200))
+            fl.put(img, "100", (int(cx + lx * (R + 13) - 10), int(cy + ly * (R + 13) + 4)), 0.35, CY)
+            fl.put(img, "0", (int(cx - lx * (R + 11) - 3), int(cy - ly * (R + 11) + 4)), 0.35, (200, 200, 200))
             deg = int(round(np.degrees(np.arctan2(ref[1], ref[0])))) % 360
             c = self.chapters[self.active]
             lbl = self._angle_label(deg)

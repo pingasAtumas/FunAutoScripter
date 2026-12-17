@@ -300,6 +300,11 @@ TIPS_UI = {
     "p_lp2_invert": "Same as axis 1's invert, applied to axis 2.",
     "p_lp2_maxspeed": "Same as axis 1's max speed, applied to axis 2.",
     "p_lp2_mininterval": "Same as axis 1's min update interval, applied to axis 2.",
+    "p_lp_predict": "Extrapolates the live-tracking position forward by the measured capture lag instead of sending it as-is, blending a linear estimate with a sinusoidal-fit estimate anchored to the detected rhythm, weighted by periodicity confidence. Only applies to Live Processing's live tracking, not the pre-processed funscript source.",
+    "p_lp_predict_lead": "Hard cap on how far ahead to extrapolate, regardless of measured lag -- protects against an occasional latency spike causing a wild overshoot.",
+    "p_lp_predict_power": "How sharply the sinusoidal term's influence ramps up with periodicity confidence (weight = confidence ^ this). Higher = trust the sine fit only when confidence is very high; lower = blend it in more readily.",
+    "p_lp_predict_linwin": "How much recent history the linear (velocity) extrapolation term's slope is estimated from.",
+    "p_lp_predict_cycles": "How many oscillation periods of recent history the sinusoidal-fit term uses.",
 }
 AXMODES = ["(from settings)", "chapter", "down", "up", "left", "right", "auto", "angle"]
 SEL_MODES = [("none", "Automatic"), ("region", "Region (tracked area)"),

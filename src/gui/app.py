@@ -198,6 +198,15 @@ class App:
         # shifts when a value is sent over serial, distinct from lp_offset_s above which shifts
         # which point of the funscript timeline is sampled.
         self.lp_output_delay_ms = float(self.cfg.get("lp_output_delay_ms", 0.0))
+        # Predictive latency compensation (src/realtime/predict.py), live-tracking source
+        # only -- extrapolates engine.latest_pos/pos2 forward by the measured capture lag
+        # instead of sending it as-is. Off by default; every constant it introduces is one
+        # of these GUI-tunable attributes, not a hardcoded default in predict.py.
+        self.lp_predict = bool(self.cfg.get("lp_predict", False))
+        self.lp_predict_max_lead_ms = float(self.cfg.get("lp_predict_max_lead_ms", 200.0))
+        self.lp_predict_conf_power = float(self.cfg.get("lp_predict_conf_power", 2.0))
+        self.lp_predict_lin_window_s = float(self.cfg.get("lp_predict_lin_window_s", 0.3))
+        self.lp_predict_sine_cycles = float(self.cfg.get("lp_predict_sine_cycles", 3.0))
         self.lp_output = None
         self.lp_spline = None
         self.lp_spline2 = None
@@ -343,6 +352,10 @@ class App:
             "lp2_min_pos": self.lp2_min_pos, "lp2_max_pos": self.lp2_max_pos, "lp2_invert": self.lp2_invert,
             "lp2_max_speed": self.lp2_max_speed, "lp2_min_interval_ms": self.lp2_min_interval_ms,
             "lp_output_delay_ms": self.lp_output_delay_ms,
+            "lp_predict": self.lp_predict, "lp_predict_max_lead_ms": self.lp_predict_max_lead_ms,
+            "lp_predict_conf_power": self.lp_predict_conf_power,
+            "lp_predict_lin_window_s": self.lp_predict_lin_window_s,
+            "lp_predict_sine_cycles": self.lp_predict_sine_cycles,
             "windows": {t: bool(dpg.get_value("mi_" + t)) for t, _, _ in WINDOWS},
             "ov_mode": dpg.get_value("ov_mode"),
             "live": dpg.get_value("p_live"),
@@ -3261,6 +3274,7 @@ class App:
             a.fps = self.rt_fps
             self.rt_engine = rt.SlidingWindowEngine(self.rt_source, a, output=None,
                                                      buffer_s=self.rt_buffer_s)
+            self.rt_engine.predict_enabled = self.lp_predict   # honour a toggle set before Start
             self.rt_engine.start()
             self.rt_live_capture_geom = (self.rt_capture_x, self.rt_capture_y,
                                           self.rt_capture_width, self.rt_capture_height)
@@ -3427,6 +3441,7 @@ class App:
                               callback=lambda s, v: (setattr(self, "lp_output_delay_ms", v), self._apply_lp_settings()))
         self._build_liveplay_axis_limits("axis 1 limits", "lp_", "p_lp_")
         self._build_liveplay_axis_limits("axis 2 limits (dual-axis)", "lp2_", "p_lp2_")
+        self._build_liveplay_predict()
         with dpg.group(horizontal=True):
             dpg.add_button(label="Connect", tag="btn_lp_start", callback=lambda: self.connect_liveplay())
             dpg.add_button(label="Disconnect", tag="btn_lp_stop", callback=lambda: self.disconnect_liveplay())
@@ -3457,6 +3472,34 @@ class App:
                                   default_value=getattr(self, attr_prefix + "min_interval_ms"),
                                   min_value=0.0, max_value=500.0, tag=tag_prefix + "mininterval",
                                   callback=set_and_apply(attr_prefix + "min_interval_ms"))
+
+    def _build_liveplay_predict(self):
+        """Predictive latency compensation (src/realtime/predict.py), live-tracking source
+        only: extrapolates the position forward by the measured capture lag instead of
+        sending it as-is, blending a linear estimate with a sinusoidal-fit estimate anchored
+        to the detected dominant period, weighted by periodicity confidence. Every constant
+        it introduces is one of these sliders -- read fresh on every call in
+        _lp_current_pos(), no restart needed for any of them."""
+        with dpg.collapsing_header(label="predict position (compensate latency)", default_open=False):
+            dpg.add_checkbox(label="enabled", default_value=self.lp_predict, tag="p_lp_predict",
+                              callback=lambda s, v: self._set_lp_predict(v))
+            dpg.add_slider_float(label="max lead (ms)", default_value=self.lp_predict_max_lead_ms,
+                                  min_value=0.0, max_value=500.0, tag="p_lp_predict_lead",
+                                  callback=lambda s, v: setattr(self, "lp_predict_max_lead_ms", v))
+            dpg.add_slider_float(label="confidence exponent", default_value=self.lp_predict_conf_power,
+                                  min_value=0.5, max_value=4.0, tag="p_lp_predict_power",
+                                  callback=lambda s, v: setattr(self, "lp_predict_conf_power", v))
+            dpg.add_slider_float(label="linear fit window (s)", default_value=self.lp_predict_lin_window_s,
+                                  min_value=0.1, max_value=1.0, tag="p_lp_predict_linwin",
+                                  callback=lambda s, v: setattr(self, "lp_predict_lin_window_s", v))
+            dpg.add_slider_float(label="sine fit cycles", default_value=self.lp_predict_sine_cycles,
+                                  min_value=1.0, max_value=6.0, tag="p_lp_predict_cycles",
+                                  callback=lambda s, v: setattr(self, "lp_predict_sine_cycles", v))
+
+    def _set_lp_predict(self, enabled):
+        self.lp_predict = enabled
+        if self.rt_engine is not None:
+            self.rt_engine.predict_enabled = enabled
 
     def _apply_lp_settings(self):
         """Pushes the current lp_*/lp2_* backing attributes into the live TCodeOutput connection
@@ -3514,9 +3557,21 @@ class App:
         there is no "funscript timeline" to shift), else the pre-processed curve sampled at the
         video's own playback time plus lp_offset_s (positive = play the curve later relative to
         the video, to compensate for device response lag or A/V sync; negative = earlier).
-        Returns (None, None) if neither is available yet."""
+        Returns (None, None) if neither is available yet.
+
+        When live-tracking and lp_predict is on, extrapolates forward by the measured
+        capture lag (engine.latest_frame_ts) instead of returning the raw, already-stale
+        latest_pos/latest_pos2 -- see SlidingWindowEngine.predict_pos()/src/realtime/predict.py."""
         engine = self.rt_engine
         if engine is not None and engine.latest_result is not None:
+            if self.lp_predict and engine.latest_frame_ts is not None:
+                lag_s = max(0.0, time.time() - engine.latest_frame_ts)
+                kw = dict(max_lead_s=self.lp_predict_max_lead_ms / 1000.0,
+                          conf_power=self.lp_predict_conf_power,
+                          lin_window_s=self.lp_predict_lin_window_s,
+                          sine_cycles=self.lp_predict_sine_cycles)
+                pos2 = engine.predict_pos(lag_s, axis=2, **kw) if engine.latest_pos2 is not None else None
+                return engine.predict_pos(lag_s, axis=1, **kw), pos2
             return engine.latest_pos, engine.latest_pos2
         self._ensure_lp_splines()
         if self.lp_spline is None or self.src is None:
@@ -3572,7 +3627,10 @@ class App:
         running, otherwise the pre-processed curve sampled at the video's own playback time --
         so the device follows along regardless of which source is actually active."""
         if dpg.does_item_exist("lp_status_text"):
-            dpg.set_value("lp_status_text", self.lp_status)
+            status = self.lp_status
+            if self.lp_predict and self.rt_engine is not None and self.rt_engine.latest_periodicity:
+                status += f"  (predicting, conf {self.rt_engine.latest_periodicity['confidence']:.2f})"
+            dpg.set_value("lp_status_text", status)
         if self.lp_output is None:
             return
         pos1, pos2 = self._lp_current_pos()

@@ -17,7 +17,9 @@ from collections import deque
 import cv2
 import numpy as np
 
+from .. import roi
 from .. import signal as sig
+from . import predict
 from .flow_step import FlowStep
 from .makima import TrailingMakimaSmoother
 
@@ -66,6 +68,12 @@ class SlidingWindowEngine:
                                       # buffer (v, p, pos, pts, ...) -- lets a GUI feed the same
                                       # plot widgets the offline Signals window already uses,
                                       # instead of a separate one-sample-at-a-time scope
+        self.predict_enabled = False  # Live Playback's predictive latency compensation --
+                                       # off by default, toggled live by the GUI without a
+                                       # restart (see predict_pos() and _process() below)
+        self.latest_periodicity = None  # {"confidence", "sine_r2", "freq_hz"} from
+                                         # roi.periodicity_score, or None (not computed when
+                                         # predict_enabled is False, or no region yet)
         self.pos_history = deque(maxlen=int(a.fps * 8))  # ~8s of position, for a GUI scope
         self.last_compute_ms = 0.0   # sig.compute()'s own wall time, for the performance budget
         self._stop = threading.Event()
@@ -145,6 +153,25 @@ class SlidingWindowEngine:
                                 "frame_size": (W, H), "cell": cell}
         self.pos_history.append((capture_ts, pos))
 
+        if self.predict_enabled and rois:
+            # One autocorrelation pass gives everything predict_pos() needs, all mutually
+            # consistent (same signal, same lag search) -- confidence (the function's own
+            # return value), sinusoidality (_sine_out) and the detected period (ac_out's
+            # "lag"), reusing roi.periodicity_score() exactly as chapter_axis()/choose_rois()
+            # already do, not a new/duplicated autocorrelation. Gated on predict_enabled so
+            # this extra pass costs nothing when the feature is off.
+            y0, x0 = rois[-1]
+            ac_out, sine_out = [], []
+            confidence = roi.periodicity_score(dx_arr, dy_arr, mag_arr, y0, x0, rh, rw,
+                                               self.a.fps, self.a, ac_out, sine_out)
+            lag = ac_out[0]["lag"] if ac_out else None
+            freq_hz = (self.a.fps / lag) if lag else 0.0
+            self.latest_periodicity = {"confidence": confidence,
+                                        "sine_r2": sine_out[0] if sine_out else 0.0,
+                                        "freq_hz": freq_hz}
+        else:
+            self.latest_periodicity = None
+
         if self._region_auto and not self.a.region and rois:
             gy, gx = mag_arr.shape[1], mag_arr.shape[2]
             y0, x0 = rois[-1]
@@ -155,6 +182,27 @@ class SlidingWindowEngine:
         if self.output:
             for pt in self.smoother.push_knot(t_ms, pos):
                 self.output.push(*pt)
+
+    def predict_pos(self, lead_s, axis=1, max_lead_s=0.2, conf_power=2.0,
+                     lin_window_s=0.3, sine_cycles=3.0):
+        """Position `lead_s` seconds ahead of the latest sample (see predict.blend_predict),
+        for Live Playback to send instead of the raw, already-stale latest_pos/latest_pos2.
+        Falls back to the raw value if there's no result yet. The secondary axis reuses the
+        primary axis's own detected frequency/confidence rather than computing its own
+        (simplification -- a genuinely independent secondary rhythm, e.g. a different-period
+        twist axis, isn't modelled)."""
+        r = self.latest_result
+        if r is None:
+            return self.latest_pos if axis == 1 else self.latest_pos2
+        pos_arr = r["pos"] if axis == 1 else r.get("pos2")
+        if pos_arr is None or len(pos_arr) == 0:
+            return self.latest_pos if axis == 1 else self.latest_pos2
+        info = self.latest_periodicity
+        freq_hz = info["freq_hz"] if info else 0.0
+        confidence = info["confidence"] if info else 0.0
+        return predict.blend_predict(pos_arr, self.a.fps, freq_hz, confidence, lead_s,
+                                      max_lead_s=max_lead_s, conf_power=conf_power,
+                                      lin_window_s=lin_window_s, sine_cycles=sine_cycles)
 
     def reset(self):
         """Drop all buffered history and flow state -- e.g. when the user changes the capture

@@ -10,6 +10,7 @@ the trailing sample's filtfilt/percentile estimate has no true future to look at
 it were the last sample of a short real video. It refines over the next buffer_s seconds as
 more data arrives, by construction, not by any added filtering here.
 """
+import math
 import threading
 import time
 from collections import deque
@@ -78,6 +79,13 @@ class SlidingWindowEngine:
         self.predict_enabled = False  # Live Playback's predictive latency compensation --
                                        # off by default, toggled live by the GUI without a
                                        # restart (see predict_pos() and _process() below)
+        self.v_smooth_s = 0.2  # exponential smoothing time constant (seconds) for the Video
+                                # window's velocity-arrow overlay only -- the raw per-frame v
+                                # sample is noisy enough to make the arrow's length visibly jitter
+                                # frame to frame even on steady motion; smoothing it for display
+                                # doesn't touch the actual analysis signal. 0 = off (raw passthrough).
+        self.latest_v_smooth = None    # smoothed r["v"][-1], updated once per _process() call
+        self.latest_v2_smooth = None   # same, for the secondary/dual-axis velocity
         self.latest_periodicity = None  # {"confidence", "sine_r2", "freq_hz"} from
                                          # roi.periodicity_score, or None (not computed when
                                          # predict_enabled is False, or no region yet)
@@ -161,6 +169,24 @@ class SlidingWindowEngine:
         self.latest_pos = pos
         pos2_arr = r.get("pos2")
         self.latest_pos2 = float(pos2_arr[-1]) if pos2_arr is not None and len(pos2_arr) else None
+
+        # Exponential smoothing of the velocity-arrow overlay only (App.overlay()'s v_override/
+        # v2_override) -- time-constant based (not a fixed per-frame alpha) so it behaves the
+        # same regardless of capture fps. alpha=1 (v_smooth_s<=0) is a plain passthrough.
+        alpha = 1.0 if self.v_smooth_s <= 0 else 1.0 - math.exp(-(1.0 / self.a.fps) / self.v_smooth_s)
+        v_arr = r["v"]
+        if len(v_arr):
+            v_now = float(v_arr[-1])
+            self.latest_v_smooth = v_now if self.latest_v_smooth is None else (
+                alpha * v_now + (1.0 - alpha) * self.latest_v_smooth)
+        v2_arr = r.get("v2")
+        if v2_arr is not None and len(v2_arr):
+            v2_now = float(v2_arr[-1])
+            self.latest_v2_smooth = v2_now if self.latest_v2_smooth is None else (
+                alpha * v2_now + (1.0 - alpha) * self.latest_v2_smooth)
+        else:
+            self.latest_v2_smooth = None
+
         rois = r["rois"]
         rh, rw = r["grid"]
         self.latest_overlay = {"region": (rois[-1][0], rois[-1][1], rh, rw) if rois else None,

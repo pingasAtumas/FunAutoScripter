@@ -161,6 +161,9 @@ class App:
         self.rt_capture_height = int(self.cfg.get("rt_capture_height", 720))
         self.rt_fps = int(self.cfg.get("rt_fps", 60))
         self.rt_buffer_s = float(self.cfg.get("rt_buffer_s", 12.0))
+        self.rt_v_smooth_s = float(self.cfg.get("rt_v_smooth_s", 0.2))  # Video window's velocity-
+                                                                          # arrow overlay only, see
+                                                                          # SlidingWindowEngine.v_smooth_s
         self.rt_source = None
         self.rt_engine = None
         # (x, y, width, height) the running ScreenSource was actually started with -- used to map
@@ -344,7 +347,7 @@ class App:
             "pretranscode_encoder": self.pretranscode_encoder,
             "rt_capture_x": self.rt_capture_x, "rt_capture_y": self.rt_capture_y,
             "rt_capture_width": self.rt_capture_width, "rt_capture_height": self.rt_capture_height,
-            "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s,
+            "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s, "rt_v_smooth_s": self.rt_v_smooth_s,
             "lp_serial_port": self.lp_serial_port, "lp_baud": self.lp_baud,
             "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id, "lp_offset_s": self.lp_offset_s,
             "lp_min_pos": self.lp_min_pos, "lp_max_pos": self.lp_max_pos, "lp_invert": self.lp_invert,
@@ -3213,6 +3216,15 @@ class App:
             dpg.add_text("How much trailing history sig.compute() re-runs over every frame.\n"
                          "Must comfortably exceed norm_window (Settings window) so it has real\n"
                          "history to normalise against.", wrap=360)
+        dpg.add_slider_float(label="velocity arrow smoothing (s)", default_value=self.rt_v_smooth_s,
+                              min_value=0.0, max_value=1.0, tag="p_rt_vsmooth",
+                              callback=lambda s, v: self._set_rt_v_smooth(v))
+        with dpg.tooltip("p_rt_vsmooth"):
+            dpg.add_text("Exponential smoothing time constant for the Video window's velocity\n"
+                         "arrow (yellow) length only -- the raw per-frame sample is noisy enough\n"
+                         "to make it visibly jitter even on steady motion. Does not affect the\n"
+                         "actual analysis signal, position, or anything sent to a device. 0 = off\n"
+                         "(raw, possibly jittery).", wrap=360)
         with dpg.group(horizontal=True):
             dpg.add_button(label="Start", tag="btn_rt_start", callback=lambda: self.start_realtime())
             dpg.add_button(label="Stop", tag="btn_rt_stop", callback=lambda: self.stop_realtime())
@@ -3263,6 +3275,11 @@ class App:
             return
         self.set_mode("rt_region")
 
+    def _set_rt_v_smooth(self, v):
+        self.rt_v_smooth_s = v
+        if self.rt_engine is not None:
+            self.rt_engine.v_smooth_s = v
+
     def start_realtime(self):
         if self.rt_engine is not None:
             return
@@ -3275,6 +3292,7 @@ class App:
             self.rt_engine = rt.SlidingWindowEngine(self.rt_source, a, output=None,
                                                      buffer_s=self.rt_buffer_s)
             self.rt_engine.predict_enabled = self.lp_predict   # honour a toggle set before Start
+            self.rt_engine.v_smooth_s = self.rt_v_smooth_s     # same, for the velocity-arrow smoothing
             self.rt_engine.start()
             self.rt_live_capture_geom = (self.rt_capture_x, self.rt_capture_y,
                                           self.rt_capture_width, self.rt_capture_height)
@@ -3372,7 +3390,8 @@ class App:
                                      # engine.latest_pos uses (pos_arr[-1])
             aw, ah = ov_info["frame_size"]
             cell = ov_info["cell"]
-            self.overlay(img, ti, r=rd, dbg=dbg, mag=mag_arr, geom=(aw // cell, ah // cell))
+            self.overlay(img, ti, r=rd, dbg=dbg, mag=mag_arr, geom=(aw // cell, ah // cell),
+                         v_override=engine.latest_v_smooth, v2_override=engine.latest_v2_smooth)
 
         canvas = np.full((CH, CW, 3), 24, np.uint8)
         canvas[oy:oy + fh, ox:ox + fw] = img
@@ -4425,12 +4444,16 @@ class App:
         rh, rw = grid
         return (int(x0 * fw / gx), int(y0 * fh / gy), int((x0 + rw) * fw / gx), int((y0 + rh) * fh / gy))
 
-    def overlay(self, img, ti, r=None, dbg=None, mag=None, geom=None):
+    def overlay(self, img, ti, r=None, dbg=None, mag=None, geom=None, v_override=None, v2_override=None):
         """Draws the region/candidate/periodicity/axis overlays (toggled by the ly_* checkboxes)
         onto img in place. Defaults to the offline state (self.res/self.dbg/self.flow[2]/self.geom)
         so existing call sites are unchanged; Live Processing (_render_live_frame) passes its own
         engine.latest_result/latest_dbg/latest_mag_arr and a geom derived from the live analysis
-        frame's own grid instead, for overlay parity with offline playback."""
+        frame's own grid instead, for overlay parity with offline playback. v_override/v2_override
+        replace r["v"][ti]/r["v2"][ti] in the velocity-arrow length calculation only (everything
+        else about r/the signal is untouched) -- Live Processing passes its own exponentially
+        smoothed value there, since the raw per-frame sample is noisy enough to make the arrow's
+        length visibly jitter frame to frame even on steady motion."""
         r = r if r is not None else self.res
         dbg = dbg if dbg is not None else self.dbg
         mag = mag if mag is not None else self.flow[2]
@@ -4499,7 +4522,8 @@ class App:
             # velocity (yellow): line with 0 and 100 ends, arrow pointing in the actual direction of motion
             cv2.line(img, (int(cx - dx * 30), int(cy - dy * 30)), (int(cx + dx * 30), int(cy + dy * 30)), (255, 255, 255), 1)
             ends(cx, cy, 30, YEL, -1.0, 14)
-            ln = 50 * float(np.clip(r["v"][ti] / r["vm"], -1, 1))
+            v_now = v_override if v_override is not None else r["v"][ti]
+            ln = 50 * float(np.clip(v_now / r["vm"], -1, 1))
             cv2.arrowedLine(img, (cx, cy), (int(cx + ux * ln), int(cy + uy * ln)), YEL, 3, tipLength=0.3)
             # funscript position (magenta), alongside, same scale. Arrow goes from 50 to the current value
             pos = float(r["fs"][ti])
@@ -4533,7 +4557,8 @@ class App:
                 cv2.line(img, (int(cx2 - dx2 * 30), int(cy2 - dy2 * 30)),
                          (int(cx2 + dx2 * 30), int(cy2 + dy2 * 30)), (60, 60, 60), 1)
                 ends2(cx2, cy2, 30, GRN, -1.0, 14)
-                ln2 = 50 * float(np.clip(float(r["v2"][ti]) / r["vm"], -1, 1))
+                v2_now = v2_override if v2_override is not None else float(r["v2"][ti])
+                ln2 = 50 * float(np.clip(v2_now / r["vm"], -1, 1))
                 cv2.arrowedLine(img, (int(cx2), int(cy2)),
                                 (int(cx2 + ux2 * ln2), int(cy2 + uy2 * ln2)), GRN, 3, tipLength=0.3)
                 pos2 = float(r["fs2"][ti])

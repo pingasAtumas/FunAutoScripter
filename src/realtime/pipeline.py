@@ -10,6 +10,7 @@ the trailing sample's filtfilt/percentile estimate has no true future to look at
 it were the last sample of a short real video. It refines over the next buffer_s seconds as
 more data arrives, by construction, not by any added filtering here.
 """
+import copy
 import threading
 import time
 from collections import deque
@@ -28,15 +29,24 @@ class SlidingWindowEngine:
     """source: anything with read() -> (frame, ts) | None and close() (e.g. ScreenSource).
     output: anything with push(t_ms, pos) and close() (e.g. tcode_output.TCodeOutput).
     a: the real argparse.Namespace from src.pipeline.build_parser() -- typically the main GUI's
-    own self.a, passed in directly and used completely unmodified by sig.compute(). Every
-    signal-parameter slider the user already has (highpass, lowpass, norm_window, floor, roi,
-    switch, period_weight, axis_ref, min_amp, min_interval, max_speed, invert, region, ...)
-    applies here exactly as it does offline, since it is the exact same object. buffer_s:
+    own self.a, passed in *by reference*, never a copy: _process() takes a fresh copy.copy() of
+    it every processed frame (self.gui_a, read-only from here), so every signal-parameter slider
+    the user already has (highpass, lowpass, norm_window, floor, roi, switch, period_weight,
+    axis_ref, min_amp, min_interval, max_speed, invert, dual_axis, ...) keeps applying live while
+    running -- confirmed broken before this: an earlier version copied gui_a *once* at
+    construction, so e.g. toggling "invert" after clicking Start changed the GUI's own overlay
+    (which reads self.a.invert directly, live) but never touched the actual computed signal,
+    which kept using whatever invert was set to at Start -- display and output silently
+    disagreeing. fps: the capture rate, passed separately and never taken from gui_a.fps, since
+    an offline video might be open at the same time with its own different fps. buffer_s:
     seconds of trailing history kept (should comfortably exceed a.norm_window)."""
 
-    def __init__(self, source, a, output=None, buffer_s=12.0, makima_window=8):
+    def __init__(self, source, a, output=None, buffer_s=12.0, makima_window=8, fps=None):
         self.source = source
-        self.a = a
+        self.gui_a = a               # live reference, read-only -- never mutated from here
+        self.fps = fps if fps is not None else a.fps
+        self.a = copy.copy(a)        # working copy _process() refreshes every frame; also what
+        self.a.fps = self.fps        # predict_pos() and callers read .fps/etc. from meanwhile
         self.output = output
         self.flow = FlowStep(cell=a.cell)
         # Region stability: choose_rois()'s own hysteresis (cur/cur_score) is local to one
@@ -50,14 +60,18 @@ class SlidingWindowEngine:
         # setting's existing offline meaning, "seconds between region updates"), then release it
         # for exactly one tick to let auto-selection run again, and relock to whatever it picks.
         # Only engages when the region was already auto (a.region unset) -- a region the user
-        # deliberately fixed is left untouched, exactly as offline.
+        # deliberately fixed is left untouched, exactly as offline. Stored in self._locked_region,
+        # a dedicated attribute -- not gui_a.region (would corrupt the GUI's own offline-video
+        # region setting while this runs) and not self.a.region either (self.a is now a fresh
+        # copy every frame, so anything stored only there wouldn't survive to the next tick).
         self._region_auto = not bool(getattr(a, "region", None))
+        self._locked_region = None
         self._region_lock_until = 0.0
-        maxlen = max(1, int(buffer_s * a.fps))
+        maxlen = max(1, int(buffer_s * self.fps))
         self.dx_buf = deque(maxlen=maxlen)
         self.dy_buf = deque(maxlen=maxlen)
         self.mag_buf = deque(maxlen=maxlen)
-        self.smoother = TrailingMakimaSmoother(window_knots=makima_window, tick_ms=1000.0 / a.fps)
+        self.smoother = TrailingMakimaSmoother(window_knots=makima_window, tick_ms=1000.0 / self.fps)
         self.latest_pos = 50.0
         self.latest_pos2 = None   # secondary/dual-axis position, only set when a.dual_axis is on
         self.latest_overlay = None   # {"region": (y0,x0,rh,rw), "frame_size": (W,H), "cell": cell}
@@ -81,7 +95,7 @@ class SlidingWindowEngine:
         self.latest_periodicity = None  # {"confidence", "sine_r2", "freq_hz"} from
                                          # roi.periodicity_score, or None (not computed when
                                          # predict_enabled is False, or no region yet)
-        self.pos_history = deque(maxlen=int(a.fps * 8))  # ~8s of position, for a GUI scope
+        self.pos_history = deque(maxlen=int(self.fps * 8))  # ~8s of position, for a GUI scope
         self.last_compute_ms = 0.0   # sig.compute()'s own wall time, for the performance budget
         self._stop = threading.Event()
         self._thread = None
@@ -131,13 +145,23 @@ class SlidingWindowEngine:
         self.dx_buf.append(dx)
         self.dy_buf.append(dy)
         self.mag_buf.append(mag)
-        if len(self.mag_buf) < max(16, int(0.5 * self.a.fps)):
+        if len(self.mag_buf) < max(16, int(0.5 * self.fps)):
             return   # not enough history yet for to_position()'s own minimum-length guard
+
+        # Fresh snapshot of the live GUI object every single processed frame -- not once at
+        # construction -- so every signal-parameter slider (including invert) keeps applying
+        # immediately while this runs. self.fps/region are engine-owned state, not gui_a's own,
+        # so they're reapplied on top rather than coming from the snapshot.
+        self.a = copy.copy(self.gui_a)
+        self.a.fps = self.fps
+        if self._region_auto:
+            self.a.region = self._locked_region
 
         if self._region_auto:
             now = time.time()
             if self.a.region and now >= self._region_lock_until:
                 self.a.region = None   # release for exactly this tick, let auto-selection run again
+                self._locked_region = None
 
         t0 = time.perf_counter()
         dx_arr, dy_arr, mag_arr = np.array(self.dx_buf), np.array(self.dy_buf), np.array(self.mag_buf)
@@ -189,7 +213,7 @@ class SlidingWindowEngine:
         if self._region_auto and not self.a.region and rois:
             gy, gx = mag_arr.shape[1], mag_arr.shape[2]
             y0, x0 = rois[-1]
-            self.a.region = f"{x0 / gx:.4f}:{y0 / gy:.4f}:{(x0 + rw) / gx:.4f}:{(y0 + rh) / gy:.4f}"
+            self._locked_region = f"{x0 / gx:.4f}:{y0 / gy:.4f}:{(x0 + rw) / gx:.4f}:{(y0 + rh) / gy:.4f}"
             self._region_lock_until = time.time() + max(0.5, getattr(self.a, "roi_window", 3.0))
 
         t_ms = capture_ts * 1000.0
@@ -226,5 +250,5 @@ class SlidingWindowEngine:
         self.dy_buf.clear()
         self.mag_buf.clear()
         if self._region_auto:
-            self.a.region = None
+            self._locked_region = None
             self._region_lock_until = 0.0

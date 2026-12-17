@@ -3283,10 +3283,13 @@ class App:
             self.rt_source = rt.ScreenSource(x=self.rt_capture_x, y=self.rt_capture_y,
                                              width=self.rt_capture_width, height=self.rt_capture_height,
                                              fps=self.rt_fps)
-            a = copy.copy(self.a)
-            a.fps = self.rt_fps
-            self.rt_engine = rt.SlidingWindowEngine(self.rt_source, a, output=None,
-                                                     buffer_s=self.rt_buffer_s)
+            # self.a itself, not a copy: the engine re-snapshots it fresh every processed frame
+            # (SlidingWindowEngine._process()), so every Settings slider -- including invert --
+            # keeps applying live while running, instead of being frozen at whatever it was when
+            # Start was clicked. fps is passed separately since the capture rate and the video
+            # pipeline's own a.fps (if a video happens to be open too) are independent.
+            self.rt_engine = rt.SlidingWindowEngine(self.rt_source, self.a, output=None,
+                                                     buffer_s=self.rt_buffer_s, fps=self.rt_fps)
             self.rt_engine.predict_enabled = self.lp_predict   # honour a toggle set before Start
             self.rt_engine.start()
             self.rt_live_capture_geom = (self.rt_capture_x, self.rt_capture_y,

@@ -2837,11 +2837,7 @@ class App:
                              "to use this.", wrap=320)
         dpg.add_input_text(label="video URL (or playlist)", tag="p_online_url", width=260, hint="https://...")
         dpg.add_checkbox(label="process after download", tag="p_online_process", default_value=True)
-        dpg.add_checkbox(label="convert to 3D after processing", tag="p_online_convert",
-                         default_value=False, callback=lambda s, v: self._update_online_convert_visibility())
-        with dpg.group(tag="g_online_iw3", show=False):
-            self.txt("muted", "uses the output folder, format and GPU setting from the "
-                              "3D Conversion tab.", wrap=320)
+        dpg.add_checkbox(label="convert to 3D after processing", tag="p_online_convert", default_value=False)
         dpg.add_slider_int(label="parallel downloads", tag="p_online_parallel", min_value=1, max_value=4,
                            default_value=2, width=150)
         with dpg.group(horizontal=True):
@@ -2852,9 +2848,6 @@ class App:
         self.txt("muted", "", tag="online_status", wrap=320)
         with dpg.child_window(tag="online_queue_list_win", width=-1, height=220, border=True):
             pass
-
-    def _update_online_convert_visibility(self):
-        dpg.configure_item("g_online_iw3", show=bool(dpg.get_value("p_online_convert")))
 
     def start_add_to_queue(self):
         url = (dpg.get_value("p_online_url") or "").strip()
@@ -3067,11 +3060,12 @@ class App:
 
     # --------------------------------------------------------------- iw3
     def build_iw3_panel(self):
-        self.txt("head", "3D Conversion (iw3)")
-        self.txt("muted", "Converts already-scripted 2D video(s) to 3D and copies the paired "
-                          ".funscript alongside each result. One shared queue: add videos here, "
-                          "from the Folder tab ('Queue selected for 3D'), or via the Online tab's "
-                          "'convert to 3D after processing' option.", wrap=320)
+        head = self.txt("head", "3D Conversion (iw3)")
+        with dpg.tooltip(head):
+            dpg.add_text("Converts already-scripted 2D video(s) to 3D and copies the paired "
+                         ".funscript alongside each result. One shared queue: add videos here, "
+                         "from the Folder tab ('Queue selected for 3D'), or via the Online tab's "
+                         "'convert to 3D after processing' option.", wrap=360)
         self._iw3_status_cache = (iw3.docker_available(), iw3.nunif_image_available())
         docker_ok, nunif_ok = self._iw3_status_cache
         self.txt("warn", "docker not found on PATH." if not docker_ok else
@@ -3118,21 +3112,24 @@ class App:
         switch/period_weight/axis_ref/min_amp/min_interval/max_speed/invert/region are the
         exact same ones already in the Settings window, operating on the exact same self.a --
         starting real-time mode just points the engine at that live object instead of a copy."""
-        self.txt("muted", "Captures the screen live (wf-recorder, wlroots/Hyprland) and shows "
-                          "the live position curve, using the exact same signal settings as "
-                          "the Settings window (same self.a object) -- no separate parameters "
-                          "here, and no device/COM port needed to start. To send a computed "
-                          "funscript to a device, use the Live Playback window instead. See "
-                          "CLAUDE.md's \"Real-time mode\".", wrap=320)
-        self.txt("warn", "Disclaimer: there is real end-to-end latency (roughly one capture "
-                         "frame interval plus GUI overhead, occasionally 60-90ms) -- noticeable "
-                         "on fast motion. Linux + wlroots/Hyprland only for now; Windows and "
-                         "X11-only desktops aren't supported yet.", wrap=320)
+        head = self.txt("head", "Live Processing")
+        with dpg.tooltip(head):
+            dpg.add_text("Captures the screen live (wf-recorder, wlroots/Hyprland) and shows "
+                         "the live position curve, using the exact same signal settings as "
+                         "the Settings window (same self.a object) -- no separate parameters "
+                         "here, and no device/COM port needed to start. To send a computed "
+                         "funscript to a device, use the Live Playback window instead. See "
+                         "CLAUDE.md's \"Real-time mode\".\n\nDisclaimer: there is real "
+                         "end-to-end latency (roughly one capture frame interval plus GUI "
+                         "overhead, occasionally 60-90ms) -- noticeable on fast motion. "
+                         "Linux + wlroots/Hyprland only for now; Windows and X11-only "
+                         "desktops aren't supported yet.", wrap=360)
         self.txt("head", "Screen capture")
-        self.txt("muted", "x/y are compositor output coordinates (see `hyprctl monitors`)", wrap=320)
         with dpg.group(horizontal=True):
             dpg.add_input_int(label="x", default_value=self.rt_capture_x, width=90, tag="p_rt_x",
                                callback=lambda s, v: setattr(self, "rt_capture_x", v))
+            with dpg.tooltip("p_rt_x"):
+                dpg.add_text("x/y are compositor output coordinates (see `hyprctl monitors`)", wrap=360)
             dpg.add_input_int(label="y", default_value=self.rt_capture_y, width=90, tag="p_rt_y",
                                callback=lambda s, v: setattr(self, "rt_capture_y", v))
         with dpg.group(horizontal=True):
@@ -3152,11 +3149,11 @@ class App:
         with dpg.group(horizontal=True):
             dpg.add_button(label="Start", tag="btn_rt_start", callback=lambda: self.start_realtime())
             dpg.add_button(label="Stop", tag="btn_rt_stop", callback=lambda: self.stop_realtime())
+        with dpg.tooltip("btn_rt_start"):
+            dpg.add_text("While running, the Video window shows the live capture (region box "
+                         "in green) and the Signals window's filtered/signal/keyframe plots "
+                         "show the current sliding buffer -- no separate preview here.", wrap=360)
         self.txt("muted", "idle", tag="rt_status_text", wrap=320)
-        self.txt("muted", "While running, the Video window shows the live capture (region box "
-                          "in green) and the Signals window's filtered/signal/keyframe plots "
-                          "show the current sliding buffer -- no separate preview here.",
-                 wrap=320)
 
     def detect_rt_monitor(self):
         """Fills rt_capture_x/y/width/height from the focused Hyprland output (`hyprctl
@@ -3316,10 +3313,12 @@ class App:
         own dual-axis support (axis_id/axis2_id): axis 2 is only actually sent when a secondary
         curve exists (self.a.dual_axis + a computed pts2, or the live engine's dual-axis
         result), same connection, interleaved as its own T-Code lines."""
-        self.txt("muted", "Connect a COM port, then it streams whatever position is currently "
-                          "available: the Live Processing window's live tracking if that's "
-                          "running, otherwise the computed/loaded funscript sampled as this "
-                          "video plays, Makima-smoothed between keyframes.", wrap=320)
+        head = self.txt("head", "Live Playback")
+        with dpg.tooltip(head):
+            dpg.add_text("Connect a COM port, then it streams whatever position is currently "
+                         "available: the Live Processing window's live tracking if that's "
+                         "running, otherwise the computed/loaded funscript sampled as this "
+                         "video plays, Makima-smoothed between keyframes.", wrap=360)
         with dpg.group(horizontal=True):
             dpg.add_combo(rt.list_ports(), label="port", default_value=self.lp_serial_port, width=160,
                           tag="p_lp_port", callback=lambda s, v: setattr(self, "lp_serial_port", v))
@@ -3662,11 +3661,7 @@ class App:
 
     # --------------------------------------------------------- pre-downscale
     def build_pretranscode_panel(self):
-        self.txt("muted", "Makes a smaller, faster-to-decode copy of the open video next to "
-                          "it, for sources whose hardware decoder runs out of GPU memory at "
-                          "full resolution (e.g. 8K VR). Open the copy instead to work on it "
-                          "-- when you save, the funscript is also copied back to pair with "
-                          "this original video.", wrap=320)
+        self.txt("head", "Pre-downscale")
         dpg.add_combo(["1280", "1920", "2560", "3840"], label="resolution (px)",
                      default_value=self.pretranscode_width, width=120,
                      tag="p_pretranscode_width", callback=lambda s, v: setattr(self, "pretranscode_width", v))

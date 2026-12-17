@@ -263,7 +263,7 @@ TIPS_UI = {
     "b_missing": "Marks only videos that do not yet have a funscript.",
     "p_online_url": "Video or playlist URL. A playlist is expanded into one queue entry per video (yt-dlp --flat-playlist), each going through the same pipeline below. Requires yt-dlp on PATH.",
     "p_online_process": "After downloading, run the normal pipeline to generate a .funscript (same as the 'Process' button, with region/zoom reset since each download is unrelated content).",
-    "p_online_convert": "After processing, also convert to 3D with iw3 (same as the 3D Conversion window) and pair the result with a renamed copy of the .funscript. Requires 'process after download' (or an existing .funscript) to produce something to pair.",
+    "p_online_convert": "After processing, also convert to 3D with iw3, using the output folder, format and GPU setting from the 3D Conversion tab, and pair the result with a renamed copy of the .funscript. Requires 'process after download' (or an existing .funscript) to produce something to pair.",
     "p_online_iw3_outdir": "Folder the converted 3D video (and its paired .funscript) will be written to.",
     "p_online_iw3_format": "Stereo packing for the converted output: Full/Half SBS, Full/Half Top-Bottom, or VR180.",
     "p_online_iw3_gpu": "Use the GPU for 3D conversion (--device nvidia.com/gpu=all). Off uses CPU, much slower.",

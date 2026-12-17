@@ -1344,6 +1344,8 @@ class App:
         dpg.add_line_series([0.0, 1.0], [0.0, 0.0], label="raw integral", tag="s_raw", parent="ty0b")
         self.series_rgb["s_raw"] = ((90, 150, 255), 1.0)
         dpg.add_scatter_series([0.0], [0.0], label="keyframes", tag="s_kf", parent="ty1")
+        dpg.add_line_series([0.0, 0.0], [0.0, 0.0], label="predicted", tag="s_predict", parent="ty1")
+        self.series_rgb["s_predict"] = ((255, 140, 0), 2.0)
         dpg.set_axis_limits("ty1", -3.0, 103.0)
 
     def on_resize(self):
@@ -3306,6 +3308,8 @@ class App:
             for tag in ("s_p", "s_pos", "s_raw"):
                 dpg.set_value(tag, [[], []])
             dpg.set_value("s_kf", [[], []])
+        if dpg.does_item_exist("s_predict"):
+            dpg.set_value("s_predict", [[], []])
         self.dirty_view = True              # let render() repaint the Video window from self.src again
 
     def tick_realtime(self):
@@ -3403,6 +3407,16 @@ class App:
         dpg.set_value("s_fs", [[], []])
         pts = r.get("pts") or []
         dpg.set_value("s_kf", [[p[0] / 1000.0 for p in pts], [p[1] for p in pts]])
+        if dpg.does_item_exist("s_predict"):
+            if self.lp_predict and engine.latest_frame_ts is not None:
+                lag_s, kw = self._lp_predict_lead_and_kwargs(engine)
+                t_last = tl[-1]
+                predicted = engine.predict_pos(lag_s, axis=1, **kw)
+                lead_shown = min(lag_s, kw["max_lead_s"])  # predict_pos() clips internally too --
+                                                            # keep the drawn line's reach honest
+                dpg.set_value("s_predict", [[t_last, t_last + lead_shown], [r["pos"][-1], predicted]])
+            else:
+                dpg.set_value("s_predict", [[], []])
         dpg.set_axis_limits("tx0", 0.0, n / fps)
 
     # --------------------------------------------------------- live playback (COM port)
@@ -3556,6 +3570,20 @@ class App:
         else:
             self.lp_times2, self.lp_spline2 = None, None
 
+    def _lp_predict_lead_and_kwargs(self, engine):
+        """(lag_s, kwargs) for engine.predict_pos() -- the measured capture lag (also shown as
+        "capture lag" in the status line) doubling as the extrapolation lead time, plus every
+        GUI-tunable constant predict_pos() takes, read fresh so slider changes apply live.
+        Shared by _lp_current_pos() (Live Playback's actual output) and _update_live_timeline()
+        (the Signals window's "predicted" series, so the graph shows the same extrapolation
+        that's actually being sent, not a different one)."""
+        lag_s = max(0.0, time.time() - engine.latest_frame_ts)
+        kw = dict(max_lead_s=self.lp_predict_max_lead_ms / 1000.0,
+                  conf_power=self.lp_predict_conf_power,
+                  lin_window_s=self.lp_predict_lin_window_s,
+                  sine_cycles=self.lp_predict_sine_cycles)
+        return lag_s, kw
+
     def _lp_current_pos(self):
         """(pos1, pos2_or_None) from whichever source is actually live right now: the Live
         Processing engine if it's running (live tracking -- lp_offset_s does NOT apply here,
@@ -3570,11 +3598,7 @@ class App:
         engine = self.rt_engine
         if engine is not None and engine.latest_result is not None:
             if self.lp_predict and engine.latest_frame_ts is not None:
-                lag_s = max(0.0, time.time() - engine.latest_frame_ts)
-                kw = dict(max_lead_s=self.lp_predict_max_lead_ms / 1000.0,
-                          conf_power=self.lp_predict_conf_power,
-                          lin_window_s=self.lp_predict_lin_window_s,
-                          sine_cycles=self.lp_predict_sine_cycles)
+                lag_s, kw = self._lp_predict_lead_and_kwargs(engine)
                 pos2 = engine.predict_pos(lag_s, axis=2, **kw) if engine.latest_pos2 is not None else None
                 return engine.predict_pos(lag_s, axis=1, **kw), pos2
             return engine.latest_pos, engine.latest_pos2

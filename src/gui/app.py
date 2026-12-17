@@ -3372,7 +3372,10 @@ class App:
                                      # engine.latest_pos uses (pos_arr[-1])
             aw, ah = ov_info["frame_size"]
             cell = ov_info["cell"]
-            self.overlay(img, ti, r=rd, dbg=dbg, mag=mag_arr, geom=(aw // cell, ah // cell))
+            pos2_arr = rd.get("pos2")
+            self.overlay(img, ti, r=rd, dbg=dbg, mag=mag_arr, geom=(aw // cell, ah // cell),
+                         pos_override=rd["pos"][ti],
+                         pos2_override=float(pos2_arr[ti]) if pos2_arr is not None else None)
 
         canvas = np.full((CH, CW, 3), 24, np.uint8)
         canvas[oy:oy + fh, ox:ox + fw] = img
@@ -4425,12 +4428,20 @@ class App:
         rh, rw = grid
         return (int(x0 * fw / gx), int(y0 * fh / gy), int((x0 + rw) * fw / gx), int((y0 + rh) * fh / gy))
 
-    def overlay(self, img, ti, r=None, dbg=None, mag=None, geom=None):
+    def overlay(self, img, ti, r=None, dbg=None, mag=None, geom=None, pos_override=None, pos2_override=None):
         """Draws the region/candidate/periodicity/axis overlays (toggled by the ly_* checkboxes)
         onto img in place. Defaults to the offline state (self.res/self.dbg/self.flow[2]/self.geom)
         so existing call sites are unchanged; Live Processing (_render_live_frame) passes its own
         engine.latest_result/latest_dbg/latest_mag_arr and a geom derived from the live analysis
-        frame's own grid instead, for overlay parity with offline playback."""
+        frame's own grid instead, for overlay parity with offline playback. pos_override/
+        pos2_override replace r["fs"][ti]/r["fs2"][ti] in the magenta position-arrow readout only:
+        "fs" is derive()'s keyframe-interpolated reconstruction, which in live mode gets
+        recomputed from scratch every tick over a constantly shifting trailing buffer -- the
+        newest keyframe near "now" is still being revised as more data arrives, so fs jumps
+        around in a way the actual output signal doesn't. Live Processing passes r["pos"][ti]/
+        r["pos2"][ti] instead -- the same continuous value engine.latest_pos/latest_pos2 (and
+        therefore Live Playback's actual T-Code output) is drawn from, so this debugging view
+        shows exactly what's being sent, not an unstable approximation of it."""
         r = r if r is not None else self.res
         dbg = dbg if dbg is not None else self.dbg
         mag = mag if mag is not None else self.flow[2]
@@ -4502,7 +4513,7 @@ class App:
             ln = 50 * float(np.clip(r["v"][ti] / r["vm"], -1, 1))
             cv2.arrowedLine(img, (cx, cy), (int(cx + ux * ln), int(cy + uy * ln)), YEL, 3, tipLength=0.3)
             # funscript position (magenta), alongside, same scale. Arrow goes from 50 to the current value
-            pos = float(r["fs"][ti])
+            pos = float(pos_override) if pos_override is not None else float(r["fs"][ti])
             lp = 30 * (pos - 50.0) / 50.0
             bx, by = cx + px * 9, cy + py * 9
             cv2.line(img, (int(bx - dx * 30), int(by - dy * 30)), (int(bx + dx * 30), int(by + dy * 30)), (110, 110, 110), 1)
@@ -4536,7 +4547,7 @@ class App:
                 ln2 = 50 * float(np.clip(float(r["v2"][ti]) / r["vm"], -1, 1))
                 cv2.arrowedLine(img, (int(cx2), int(cy2)),
                                 (int(cx2 + ux2 * ln2), int(cy2 + uy2 * ln2)), GRN, 3, tipLength=0.3)
-                pos2 = float(r["fs2"][ti])
+                pos2 = float(pos2_override) if pos2_override is not None else float(r["fs2"][ti])
                 lp2 = 30 * (pos2 - 50.0) / 50.0
                 bx2, by2 = cx2 + px2 * 9, cy2 + py2 * 9
                 cv2.line(img, (int(bx2 - dx2 * 30), int(by2 - dy2 * 30)),

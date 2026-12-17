@@ -178,6 +178,18 @@ class App:
                                                                       # (not live tracking), to
                                                                       # compensate for device
                                                                       # response lag or A/V sync
+        # Per-axis safety/device settings (TCodeOutput.configure()), independent of the
+        # funscript's own --max-speed/--invert. Defaults are all no-ops (full range, no limit).
+        self.lp_min_pos = float(self.cfg.get("lp_min_pos", 0.0))
+        self.lp_max_pos = float(self.cfg.get("lp_max_pos", 100.0))
+        self.lp_invert = bool(self.cfg.get("lp_invert", False))
+        self.lp_max_speed = float(self.cfg.get("lp_max_speed", 0.0))
+        self.lp_min_interval_ms = float(self.cfg.get("lp_min_interval_ms", 0.0))
+        self.lp2_min_pos = float(self.cfg.get("lp2_min_pos", 0.0))
+        self.lp2_max_pos = float(self.cfg.get("lp2_max_pos", 100.0))
+        self.lp2_invert = bool(self.cfg.get("lp2_invert", False))
+        self.lp2_max_speed = float(self.cfg.get("lp2_max_speed", 0.0))
+        self.lp2_min_interval_ms = float(self.cfg.get("lp2_min_interval_ms", 0.0))
         self.lp_output = None
         self.lp_spline = None
         self.lp_spline2 = None
@@ -318,6 +330,10 @@ class App:
             "rt_fps": self.rt_fps, "rt_buffer_s": self.rt_buffer_s,
             "lp_serial_port": self.lp_serial_port, "lp_baud": self.lp_baud,
             "lp_axis_id": self.lp_axis_id, "lp_axis2_id": self.lp_axis2_id, "lp_offset_s": self.lp_offset_s,
+            "lp_min_pos": self.lp_min_pos, "lp_max_pos": self.lp_max_pos, "lp_invert": self.lp_invert,
+            "lp_max_speed": self.lp_max_speed, "lp_min_interval_ms": self.lp_min_interval_ms,
+            "lp2_min_pos": self.lp2_min_pos, "lp2_max_pos": self.lp2_max_pos, "lp2_invert": self.lp2_invert,
+            "lp2_max_speed": self.lp2_max_speed, "lp2_min_interval_ms": self.lp2_min_interval_ms,
             "windows": {t: bool(dpg.get_value("mi_" + t)) for t, _, _ in WINDOWS},
             "ov_mode": dpg.get_value("ov_mode"),
             "live": dpg.get_value("p_live"),
@@ -3317,10 +3333,51 @@ class App:
                          "video playback -- positive plays it later (compensates for a device "
                          "that reacts slowly), negative earlier. Only affects the pre-processed "
                          "source, not Live Processing's live tracking.", wrap=360)
+        self._build_liveplay_axis_limits("axis 1 limits", "lp_", "p_lp_")
+        self._build_liveplay_axis_limits("axis 2 limits (dual-axis)", "lp2_", "p_lp2_")
         with dpg.group(horizontal=True):
             dpg.add_button(label="Connect", tag="btn_lp_start", callback=lambda: self.connect_liveplay())
             dpg.add_button(label="Disconnect", tag="btn_lp_stop", callback=lambda: self.disconnect_liveplay())
         self.txt("muted", "idle", tag="lp_status_text", wrap=320)
+
+    def _build_liveplay_axis_limits(self, header, attr_prefix, tag_prefix):
+        """Builds one axis's collapsible group of device safety settings (TCodeOutput.configure()):
+        position rescale, inversion, speed limit and minimum update interval. `attr_prefix` is
+        "lp_"/"lp2_" (backing attribute names), `tag_prefix` is "p_lp_"/"p_lp2_" (widget tags)."""
+        def set_and_apply(attr):
+            def cb(s, v):
+                setattr(self, attr, v)
+                self._apply_lp_settings()
+            return cb
+        with dpg.collapsing_header(label=header, default_open=False):
+            dpg.add_slider_float(label="min position", default_value=getattr(self, attr_prefix + "min_pos"),
+                                  min_value=0.0, max_value=100.0, tag=tag_prefix + "minpos",
+                                  callback=set_and_apply(attr_prefix + "min_pos"))
+            dpg.add_slider_float(label="max position", default_value=getattr(self, attr_prefix + "max_pos"),
+                                  min_value=0.0, max_value=100.0, tag=tag_prefix + "maxpos",
+                                  callback=set_and_apply(attr_prefix + "max_pos"))
+            dpg.add_checkbox(label="invert", default_value=getattr(self, attr_prefix + "invert"),
+                              tag=tag_prefix + "invert", callback=set_and_apply(attr_prefix + "invert"))
+            dpg.add_slider_float(label="max speed (units/s)", default_value=getattr(self, attr_prefix + "max_speed"),
+                                  min_value=0.0, max_value=500.0, tag=tag_prefix + "maxspeed",
+                                  callback=set_and_apply(attr_prefix + "max_speed"))
+            dpg.add_slider_float(label="min update interval (ms)",
+                                  default_value=getattr(self, attr_prefix + "min_interval_ms"),
+                                  min_value=0.0, max_value=500.0, tag=tag_prefix + "mininterval",
+                                  callback=set_and_apply(attr_prefix + "min_interval_ms"))
+
+    def _apply_lp_settings(self):
+        """Pushes the current lp_*/lp2_* backing attributes into the live TCodeOutput connection
+        (if one exists) without reconnecting -- called from every new control's callback and once
+        right after connect_liveplay() creates the connection."""
+        if self.lp_output is None:
+            return
+        self.lp_output.configure(self.lp_axis_id, min_pos=self.lp_min_pos, max_pos=self.lp_max_pos,
+                                  invert=self.lp_invert, max_speed=self.lp_max_speed,
+                                  min_interval_ms=self.lp_min_interval_ms)
+        self.lp_output.configure(self.lp_axis2_id, min_pos=self.lp2_min_pos, max_pos=self.lp2_max_pos,
+                                  invert=self.lp2_invert, max_speed=self.lp2_max_speed,
+                                  min_interval_ms=self.lp2_min_interval_ms)
 
     def refresh_lp_ports(self):
         ports = rt.list_ports()
@@ -3388,6 +3445,7 @@ class App:
             return
         try:
             self.lp_output = rt.TCodeOutput(self.lp_serial_port, baud=self.lp_baud, axis_id=self.lp_axis_id)
+            self._apply_lp_settings()
             self.lp_status = "connected"
         except Exception as e:
             # list_ports() is only used here, to help diagnose -- NOT as a precondition for the

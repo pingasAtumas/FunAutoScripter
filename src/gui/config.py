@@ -289,6 +289,16 @@ TIPS_UI = {
     "btn_pretranscode": "Makes a smaller, faster-to-decode copy of the open video next to it (<name>.pretranscode.mp4), for sources whose hardware decoder runs out of GPU memory at full resolution (e.g. 8K VR). Open that file instead to work on it -- when you save, the funscript is also copied back to pair with this original video.",
     "btn_pretranscode_cancel": "Stops the running downscale. The partial output file may remain.",
     "btn_pretranscode_delete": "Deletes this proxy video and its sidecar/cache files. Does not touch the original video or its funscript.",
+    "p_lp_minpos": "Rescales the full 0-100 output range so 0 maps to this value instead of 0 -- the whole motion range is preserved, just compressed/shifted, not clipped. Independent of the funscript's own --invert/--max-speed.",
+    "p_lp_maxpos": "Rescales the full 0-100 output range so 100 maps to this value instead of 100 -- the whole motion range is preserved, just compressed/shifted, not clipped. Independent of the funscript's own --invert/--max-speed.",
+    "p_lp_invert": "Inverts this axis's output (100 - position) at the device connection, independent of the funscript's own --invert.",
+    "p_lp_maxspeed": "Caps how fast the sent position may change, in 0-100 units per second. 0 = no limit. Independent of the funscript's own --max-speed, which only affects offline keyframe generation.",
+    "p_lp_mininterval": "Minimum time between two values actually sent to the device for this axis, in milliseconds. A tick arriving sooner is silently dropped. 0 = no limit.",
+    "p_lp2_minpos": "Same as axis 1's min position, applied to axis 2.",
+    "p_lp2_maxpos": "Same as axis 1's max position, applied to axis 2.",
+    "p_lp2_invert": "Same as axis 1's invert, applied to axis 2.",
+    "p_lp2_maxspeed": "Same as axis 1's max speed, applied to axis 2.",
+    "p_lp2_mininterval": "Same as axis 1's min update interval, applied to axis 2.",
 }
 AXMODES = ["(from settings)", "chapter", "down", "up", "left", "right", "auto", "angle"]
 SEL_MODES = [("none", "Automatic"), ("region", "Region (tracked area)"),

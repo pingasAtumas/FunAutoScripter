@@ -68,6 +68,13 @@ class SlidingWindowEngine:
                                       # buffer (v, p, pos, pts, ...) -- lets a GUI feed the same
                                       # plot widgets the offline Signals window already uses,
                                       # instead of a separate one-sample-at-a-time scope
+        self.latest_dbg = None        # per-window debug dicts (roi.choose_rois' own dbg output,
+                                       # one entry per window in the current buffer) -- lets a GUI
+                                       # draw the exact same region/candidate/periodicity/axis
+                                       # overlays offline playback already does, via App.overlay()
+        self.latest_mag_arr = None    # the trailing buffer's raw magnitude array (T, gy, gx) --
+                                       # App.derive()'s mag_max percentile and the "frame magnitude"
+                                       # overlay layer both need the full buffer, not just latest_pos
         self.predict_enabled = False  # Live Playback's predictive latency compensation --
                                        # off by default, toggled live by the GUI without a
                                        # restart (see predict_pos() and _process() below)
@@ -138,9 +145,16 @@ class SlidingWindowEngine:
         # curve) when a.dual_axis is set, exactly like the offline pipeline (src.pipeline.process)
         # already does -- omitting it here would silently drop dual-axis support live even when
         # the user's own settings ask for it.
-        r = sig.compute(self.a, dx_arr, dy_arr, mag_arr, a2=sig.build_a2(self.a))
+        # dbg (fresh list every call -- choose_rois()/velocity() only ever append to it, so
+        # reusing one across calls would grow it unbounded) populates it with the same per-window
+        # debug data (candidates, scores, chosen region, axis) offline playback's overlay()
+        # already draws from, for parity in the GUI's Video window.
+        dbg = []
+        r = sig.compute(self.a, dx_arr, dy_arr, mag_arr, dbg, a2=sig.build_a2(self.a))
         self.last_compute_ms = (time.perf_counter() - t0) * 1000.0
         self.latest_result = r
+        self.latest_dbg = dbg
+        self.latest_mag_arr = mag_arr
 
         pos_arr = r["pos"]
         pos = float(pos_arr[-1]) if len(pos_arr) else 50.0

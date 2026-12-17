@@ -4,6 +4,8 @@ All notable changes to FunAutoScripter are recorded here, newest first. Versions
 
 ## [Unreleased]
 
+- Live Processing now draws the same region/candidate/periodicity/axis overlays offline playback does (the `ly_roi`/`ly_cand`/`ly_heat`/`ly_mag`/`ly_per`/`ly_axis` checkboxes), not just a plain green region box. `App.overlay()`/`rect()` were generalized to accept the result/debug/magnitude/grid data explicitly instead of only reading offline-only state, and `SlidingWindowEngine` now produces the same per-window debug data (`src.roi.choose_rois()`'s own `dbg`, reused unmodified) the offline pipeline already did.
+
 - Added predictive latency compensation to Live Playback (`src/realtime/predict.py`, "predict position" group): extrapolates the live-tracking position forward by the measured capture lag instead of sending it as-is, blending a linear (velocity) estimate with a sinusoidal-fit estimate anchored to the motion's own detected dominant period -- so it curves through peaks/valleys instead of overshooting them the way linear extrapolation alone does -- weighted by periodicity confidence (`src.roi.periodicity_score`, reused unmodified) raised to a tunable power. Every constant this introduces (max lead cap, confidence exponent, both fit-window sizes) is a GUI slider, off by default.
 
 - Added "Select capture region (drag on video)" to Live Processing: drag a rectangle directly on the live preview in the Video window instead of typing x/y/width/height, by reusing the offline pipeline's own drag-rectangle selection machinery on the live frame. Maps the dragged fraction back to absolute screen pixels using the geometry the running capture was actually started with, then restarts capture with the refined area.

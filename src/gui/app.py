@@ -3342,38 +3342,40 @@ class App:
             self._update_live_timeline(engine)
 
     def _render_live_frame(self, engine):
-        """Writes the engine's latest captured frame (plus its region-box overlay, in green)
-        directly into self.buf, the same raw-texture buffer render() writes into for normal
-        offline playback -- the Video window displays whatever is in it either way, so this
-        needs no separate preview widget. Also sets self.view to this frame's letterbox and
-        draws the generic drag-rectangle (draw_sel/handle_mouse, normally offline-only) so the
-        "rt_region" mode (selecting the screen-capture area, see _apply_rt_region_selection) can
-        reuse that machinery directly on the live preview."""
+        """Writes the engine's latest captured frame -- plus the same region/candidate/
+        periodicity/axis overlays offline playback draws (self.overlay(), toggled by the same
+        ly_* checkboxes) -- directly into self.buf, the same raw-texture buffer render() writes
+        into for normal offline playback -- the Video window displays whatever is in it either
+        way, so this needs no separate preview widget. Also sets self.view to this frame's
+        letterbox and draws the generic drag-rectangle (draw_sel/handle_mouse, normally
+        offline-only) so the "rt_region" mode (selecting the screen-capture area, see
+        _apply_rt_region_selection) can reuse that machinery directly on the live preview."""
         frame = engine.latest_frame
         gray = frame if frame.ndim == 2 else frame.mean(axis=2).astype(np.uint8)
         h, w = gray.shape
         s = min(CW / w, CH / h)
         fw, fh = max(2, int(w * s)), max(2, int(h * s))
-        img = cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA)
+        img = cv2.cvtColor(cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
         ox, oy = (CW - fw) // 2, (CH - fh) // 2
         self.view = (ox, oy, fw, fh)
         if self.rect_reset and self.mode == "rt_region":
             self.rect_reset = False
             self.place_rect()
+
+        r, dbg, mag_arr, ov_info = engine.latest_result, engine.latest_dbg, engine.latest_mag_arr, engine.latest_overlay
+        if r is not None and dbg and ov_info is not None:
+            # derive() is the same per-result enrichment (fs/widx/vm/mag_max/...) offline
+            # playback already runs once per compute() call -- a pure function of its args, so
+            # it works identically against the live engine's own result/dbg/mag buffer.
+            rd = self.derive(self.a, r, dbg, mag_arr)
+            ti = len(rd["v"]) - 1   # the buffer's own newest sample -- "now", same convention
+                                     # engine.latest_pos uses (pos_arr[-1])
+            aw, ah = ov_info["frame_size"]
+            cell = ov_info["cell"]
+            self.overlay(img, ti, r=rd, dbg=dbg, mag=mag_arr, geom=(aw // cell, ah // cell))
+
         canvas = np.full((CH, CW, 3), 24, np.uint8)
-        canvas_gray = np.full((CH, CW), 24, np.uint8)
-        canvas_gray[oy:oy + fh, ox:ox + fw] = img
-        canvas[..., 0] = canvas[..., 1] = canvas[..., 2] = canvas_gray
-        overlay = engine.latest_overlay
-        region = overlay.get("region") if overlay else None
-        if region:
-            y0, x0, rh, rw = region
-            cell = overlay["cell"]
-            aw, ah = overlay["frame_size"]   # the downscaled analysis frame's own dimensions
-            fx0, fy0, fx1, fy1 = x0 * cell / aw, y0 * cell / ah, (x0 + rw) * cell / aw, (y0 + rh) * cell / ah
-            bx0, by0 = ox + int(fx0 * w * s), oy + int(fy0 * h * s)
-            bx1, by1 = ox + int(fx1 * w * s), oy + int(fy1 * h * s)
-            cv2.rectangle(canvas, (bx0, by0), (bx1, by1), (0, 255, 0), 2)
+        canvas[oy:oy + fh, ox:ox + fw] = img
         if self.mode == "rt_region":
             self.draw_sel(canvas)
         self.buf[..., :3] = canvas[..., ::-1] * (1.0 / 255.0)
@@ -4418,16 +4420,24 @@ class App:
         r = self.res
         return int(min(max(round((self.t - self.a.start) * self.fps()), 0), len(r["t"]) - 1))
 
-    def rect(self, y0, x0, fw, fh):
-        gx, gy = self.geom
-        rh, rw = self.res["grid"]
+    def rect(self, y0, x0, fw, fh, geom, grid):
+        gx, gy = geom
+        rh, rw = grid
         return (int(x0 * fw / gx), int(y0 * fh / gy), int((x0 + rw) * fw / gx), int((y0 + rh) * fh / gy))
 
-    def overlay(self, img, ti):
-        r = self.res
+    def overlay(self, img, ti, r=None, dbg=None, mag=None, geom=None):
+        """Draws the region/candidate/periodicity/axis overlays (toggled by the ly_* checkboxes)
+        onto img in place. Defaults to the offline state (self.res/self.dbg/self.flow[2]/self.geom)
+        so existing call sites are unchanged; Live Processing (_render_live_frame) passes its own
+        engine.latest_result/latest_dbg/latest_mag_arr and a geom derived from the live analysis
+        frame's own grid instead, for overlay parity with offline playback."""
+        r = r if r is not None else self.res
+        dbg = dbg if dbg is not None else self.dbg
+        mag = mag if mag is not None else self.flow[2]
+        geom = geom if geom is not None else self.geom
+        grid = r["grid"]
         fh, fw = img.shape[:2]
-        gx, gy = self.geom
-        d = self.dbg[int(r["widx"][ti])]
+        d = dbg[int(r["widx"][ti])]
         get = dpg.get_value
         if get("ly_heat"):
             E = d["E"]
@@ -4436,33 +4446,33 @@ class App:
             h = cv2.resize(h, (fw, fh), interpolation=cv2.INTER_NEAREST)
             img[:] = cv2.addWeighted(img, 0.65, h, 0.35, 0)
         if get("ly_mag"):
-            m = np.clip(self.flow[2][ti].astype(np.float32) / r["mag_max"], 0, 1)
+            m = np.clip(mag[ti].astype(np.float32) / r["mag_max"], 0, 1)
             h = cv2.applyColorMap((m * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
             h = cv2.resize(h, (fw, fh), interpolation=cv2.INTER_NEAREST)
             img[:] = cv2.addWeighted(img, 0.5, h, 0.5, 0)
         if get("ly_per") and d["cands"]:
             ov = img.copy()
             for c in d["cands"]:
-                b = self.rect(c["y"], c["x"], fw, fh)
+                b = self.rect(c["y"], c["x"], fw, fh, geom, grid)
                 col = cv2.applyColorMap(np.array([[int(255 * min(max(c["period"], 0), 1))]], np.uint8),
                                         cv2.COLORMAP_JET)[0, 0]
                 cv2.rectangle(ov, (b[0], b[1]), (b[2], b[3]), tuple(int(q) for q in col), -1)
             img[:] = cv2.addWeighted(img, 0.6, ov, 0.4, 0)
             for c in d["cands"]:
-                b = self.rect(c["y"], c["x"], fw, fh)
+                b = self.rect(c["y"], c["x"], fw, fh, geom, grid)
                 fl.put(img, f"P {c['period']:.2f}", (b[0] + 3, b[1] + 13), 0.4)
         if get("ly_cand"):
             for c in d["cands"]:
-                b = self.rect(c["y"], c["x"], fw, fh)
+                b = self.rect(c["y"], c["x"], fw, fh, geom, grid)
                 col = fl.PALETTE[c["i"] % len(fl.PALETTE)]
                 fl.box(img, b, col, 1)
                 fl.put(img, f"{c['score']:.2f}", (b[0] + 3, b[1] + 13), 0.4, col)
             if d["prev"] is not None and tuple(d["prev"]) != tuple(d["chosen"]):
-                b = self.rect(d["prev"][0], d["prev"][1], fw, fh)
+                b = self.rect(d["prev"][0], d["prev"][1], fw, fh, geom, grid)
                 fl.box(img, b, (255, 255, 0), 2)
         if get("ly_axis"):
             self.draw_compass(img, d, r)
-        roi = self.rect(d["chosen"][0], d["chosen"][1], fw, fh)
+        roi = self.rect(d["chosen"][0], d["chosen"][1], fw, fh, geom, grid)
         if get("ly_roi"):
             fl.box(img, roi, (0, 255, 0), 3)
         if get("ly_axis") and "axis" in d:
